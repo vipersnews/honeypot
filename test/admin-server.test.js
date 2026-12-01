@@ -43,6 +43,30 @@ function readConfigAfterRestart() {
   return JSON.parse(child.stdout);
 }
 
+test('records page requests and follow-on outcomes under the browser activity identifier', async (t) => {
+  const server = createStandaloneServer();
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+  const first = await request(server, 'GET', '/products', undefined, { 'x-request-id': 'timeline-entry' });
+  const cookie = first.headers['set-cookie'].find((value) => value.startsWith('harborline_activity=')).split(';', 1)[0];
+  await request(server, 'GET', '/transfer', undefined, { cookie, 'x-request-id': 'timeline-transfer' });
+  await request(server, 'POST', '/api/login', '{}', { cookie, 'content-type': 'application/json', 'x-request-id': 'timeline-login' });
+  await request(server, 'GET', '/products', undefined, { 'x-request-id': 'timeline-independent' });
+
+  const report = JSON.parse((await request(server, 'GET', '/api/admin/events')).body);
+  const entry = report.findLast((event) => event.request_id === 'timeline-entry');
+  assert.ok(entry.activity_id);
+  assert.deepEqual(report.filter((event) => event.activity_id === entry.activity_id).map((event) => [event.event_type, event.path, event.status]), [
+    [entry.event_type, '/products', entry.status],
+    ['redirect', '/transfer', 302],
+    ['login_attempt', '/', undefined],
+    ['request_failed', '/api/login', 400],
+  ]);
+  assert.ok(['page_view', 'decoy_response'].includes(entry.event_type));
+  assert.notEqual(report.findLast((event) => event.request_id === 'timeline-independent').activity_id, entry.activity_id);
+});
+
 test('restart prunes expired event rows from the telemetry file', (t) => {
   const original = fs.existsSync(telemetryPath) ? fs.readFileSync(telemetryPath, 'utf8') : null;
   t.after(() => {

@@ -26,7 +26,7 @@
     $('#max-response-bytes').value = config.routing.maxResponseBytes;
     $('#project-domain').value = config.lureSettings?.projectOrigin || '';
     const promptOptions = config.prompts.map((prompt) => `<option value="${escapeHtml(prompt.id)}">${escapeHtml(prompt.id)}</option>`).join('');
-    $('#prompts-editor').innerHTML = config.prompts.map((prompt) => `<article class="prompt-row" data-prompt-row>
+    $('#prompts-editor').innerHTML = config.prompts.map((prompt) => `<article class="prompt-row" data-prompt-row data-prompt-id="${escapeHtml(prompt.id)}" id="prompt-${escapeHtml(prompt.id)}">
       ${field('Prompt ID', prompt.id, 'id')}${field('Category', prompt.category, 'category')}
       <label class="editor-field"><span>Template</span><textarea data-key="template">${escapeHtml(prompt.template)}</textarea></label>
       <button class="delete-row" type="button" aria-label="Remove prompt">×</button></article>`).join('') || '<div class="empty-editor">No templates yet. Add one or import a CSV catalog.</div>';
@@ -162,6 +162,68 @@
     select.value = types.includes(current) ? current : '';
   }
 
+  const activityGroups = new Map();
+  function graphSelection() {
+    return activityGroups.get($('#timeline-session').value) || [];
+  }
+
+  function renderTimeline() {
+    const selection = $('#timeline-session').value;
+    const activity = activityGroups.get(selection) || [];
+    $('#timeline-context').textContent = activity.length
+      ? `${activity.length} events · ${selection === 'unlinked' ? 'Independent requests with no recorded correlation.' : 'Linked by a recorded identifier. The identifier describes activity, not a verified person.'}`
+      : 'No activity has been recorded.';
+    $('#timeline-events').innerHTML = activity.map((event, index) => {
+      const elapsed = Date.parse(event.timestamp) - Date.parse(activity[0].timestamp);
+      const servedPrompt = config?.prompts?.find((prompt) => prompt.id === event.prompt_id);
+      const servedRoute = [...(config?.routes || []), ...(config?.sourceRoutes || [])].find((route) => route.id === event.route_id);
+      const servedCve = servedRoute?.syntheticCveId || config?.graph?.nodes?.find((node) => node.routeId === event.route_id && node.cveId)?.cveId;
+      const servedMarkup = servedPrompt
+        ? `<strong>${escapeHtml(servedPrompt.id)}</strong><p class="served-prompt-preview">${escapeHtml(servedPrompt.template)}</p><a class="prompt-jump" href="#configuration" data-prompt-id="${escapeHtml(servedPrompt.id)}">View prompt</a>`
+        : servedCve ? `<strong>${escapeHtml(servedCve)}</strong><p>Synthetic CVE finding served on this route.</p>`
+          : '<span class="muted">No prompt or CVE recorded for this event.</span>';
+      const details = [event.redirect_path && `Redirect to ${event.redirect_path}`, event.canary_id, event.prompt_id, event.action, event.product_id, event.decision, event.post_variables && `POST variables: ${JSON.stringify(event.post_variables)}`].filter(Boolean).join(' · ');
+      const metadata = {
+        'Request ID': event.request_id, 'Source IP': event.ip_address, 'User agent': event.user_agent,
+        'Referrer (client-reported)': event.headers?.referer, 'Route': event.route_id,
+      };
+      return `<li><div class="timeline-event"><time datetime="${escapeHtml(event.timestamp)}">${escapeHtml(new Date(event.timestamp).toLocaleString())}${selection !== 'unlinked' && index ? ` · +${(elapsed / 1000).toFixed(3)} s` : ''}</time>
+        <div><strong>${escapeHtml((event.event_type || 'event').replaceAll('_', ' '))}</strong> · <code>${escapeHtml([event.method, event.path || event.route_id].filter(Boolean).join(' '))}</code>${event.status ? ` · HTTP ${escapeHtml(event.status)}` : ''}</div>
+        ${details ? `<div class="muted">${escapeHtml(details)}</div>` : ''}
+        <details><summary>Request details</summary><dl>${Object.entries(metadata).filter(([, value]) => value).map(([label, value]) => `<dt>${label}</dt><dd>${escapeHtml(value)}</dd>`).join('')}</dl></details></div><div class="timeline-served">${servedMarkup}</div></li>`;
+    }).join('');
+    $$('.prompt-jump', $('#timeline-events')).forEach((link) => link.addEventListener('click', () => {
+      const row = $$('#prompts-editor [data-prompt-row]').find((item) => item.dataset.promptId === link.dataset.promptId);
+      if (!row) return;
+      location.hash = '#configuration';
+      window.setTimeout(() => { row.scrollIntoView({ behavior: 'smooth', block: 'center' }); row.classList.add('prompt-highlight'); window.setTimeout(() => row.classList.remove('prompt-highlight'), 1800); }, 0);
+    }));
+  }
+
+  function updateTimeline(events) {
+    const select = $('#timeline-session');
+    const selection = select.value;
+    const mode = $('#timeline-correlation').value;
+    activityGroups.clear();
+    for (const event of [...events].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp))) {
+      let key;
+      if (mode === 'ip-agent') key = event.ip_address && event.user_agent ? `ip-agent:${event.ip_address}|${event.user_agent}` : 'unlinked';
+      else if (mode === 'ip') key = event.ip_address ? `ip:${event.ip_address}` : 'unlinked';
+      else if (mode === 'session') key = event.session_id ? `session:${event.session_id}` : 'unlinked';
+      else key = event.activity_id ? `browser:${event.activity_id}` : event.session_id ? `session:${event.session_id}` : 'unlinked';
+      if (!activityGroups.has(key)) activityGroups.set(key, []);
+      activityGroups.get(key).push(event);
+    }
+    const groups = [...activityGroups].sort(([aKey, a], [bKey, b]) => Number(aKey === 'unlinked') - Number(bKey === 'unlinked') || Date.parse(b.at(-1).timestamp) - Date.parse(a.at(-1).timestamp));
+    select.innerHTML = groups.map(([key, activity]) => {
+      const start = activity[0];
+      const label = key === 'unlinked' ? 'Missing correlation data' : `${mode === 'ip-agent' ? 'IP + user agent' : mode === 'ip' ? 'IP address' : mode === 'session' ? 'Recorded session' : 'Browser activity'} · ${start.ip_address || 'IP unavailable'} · ${start.path || '/'} · ${new Date(start.timestamp).toLocaleString()} · ${key.slice(key.indexOf(':') + 1).slice(0, 8)}`;
+      return `<option value="${escapeHtml(key)}">${escapeHtml(label)} (${activity.length})</option>`;
+    }).join('');
+    if (activityGroups.has(selection)) select.value = selection;
+    renderTimeline();
+  }
+
   async function loadEvents() {
     const params = new URLSearchParams();
     if ($('#filter-time').value) params.set('since', $('#filter-time').value);
@@ -171,8 +233,10 @@
     currentEvents = await api(`/api/admin/events?${params}`);
     const allEvents = await api('/api/admin/events');
     updateFilterTypes(allEvents);
+    updateTimeline(allEvents);
     $('#events-table').innerHTML = currentEvents.length ? [...currentEvents].reverse().map((event) => `<tr>
       <td>${escapeHtml(new Date(event.timestamp).toLocaleString())}</td>
+      <td><span class="event-pill">${escapeHtml(event.method || '—')}</span></td>
       <td><span class="event-pill ${event.canary_id ? 'canary' : ''}">${escapeHtml(event.event_type || 'event')}</span></td>
       <td>${escapeHtml(event.path || event.route_id || '—')}<br /><span class="muted">${escapeHtml(event.route_id || '')}</span></td>
       <td>${escapeHtml(event.canary_id || event.prompt_id || '—')}</td>
@@ -199,30 +263,81 @@
       return;
     }
     if (!nodes.length) { $('#graph-view').innerHTML = '<p class="muted">Telemetry is present, but no configured graph nodes match it.</p>'; return; }
-    const width = Math.max(780, Math.min(1280, 520 + nodes.length * 44));
-    const height = Math.max(360, Math.min(720, 300 + nodes.length * 14));
+    const activity = graphSelection();
+    const pageVisits = activity.filter((event) => event.path).map((event, index) => ({
+      ...event,
+      flowId: `${event.request_id || event.timestamp}:${index}`,
+      flowLabel: event.path,
+    }));
+    const flowNodes = pageVisits;
+    const isActivityFlow = flowNodes.length > 0;
+    const width = isActivityFlow ? Math.max(780, flowNodes.length * 190 + 100) : Math.max(780, Math.min(1280, 520 + nodes.length * 44));
+    const height = isActivityFlow ? 390 : Math.max(360, Math.min(720, 300 + nodes.length * 14));
     const center = { x: width / 2, y: height / 2 };
     const radius = Math.min(width * 0.36, height * 0.36);
-    const coords = new Map(nodes.map((node, index) => {
+    const coords = new Map((isActivityFlow ? flowNodes : nodes).map((node, index) => {
+      if (isActivityFlow) return [node.flowId || node.id, { x: 100 + index * ((width - 200) / Math.max(1, flowNodes.length - 1)), y: height / 2 }];
       const angle = -Math.PI / 2 + (index * Math.PI * 2) / Math.max(1, nodes.length);
       return [node.id, { x: center.x + Math.cos(angle) * radius, y: center.y + Math.sin(angle) * radius }];
     }));
-    const edgeMarkup = graph.edges.map((edge) => {
+    const flowEdges = pageVisits.slice(1).map((event, index) => ({ from: pageVisits[index].flowId, to: event.flowId, step: index + 1, fromLabel: pageVisits[index].flowLabel, toLabel: event.flowLabel }));
+    const edgeList = isActivityFlow ? flowEdges : graph.edges.map((edge) => ({ ...edge, observed: edge.observed > 0, step: null }));
+    const edgeMarkup = edgeList.map((edge) => {
       const from = coords.get(edge.from); const to = coords.get(edge.to); if (!from || !to) return '';
+      const selected = isActivityFlow;
       const observed = edge.observed > 0;
       const midpoint = (from.x + to.x) / 2;
       const curve = edge.from === edge.to ? 44 : (from.y + to.y) / 2 < center.y ? -26 : 26;
-      return `<g><path class="graph-edge ${observed ? 'observed' : ''}" d="M ${from.x} ${from.y} Q ${midpoint} ${(from.y + to.y) / 2 + curve} ${to.x} ${to.y}" fill="none"/><text class="graph-count" x="${midpoint}" y="${(from.y + to.y) / 2 + curve - 8}" text-anchor="middle">${observed ? `${edge.observed} observed` : 'configured'}</text></g>`;
+      const label = edge.step ? `Step ${edge.step}: ${edge.fromLabel} → ${edge.toLabel}` : observed ? `${edge.observed} observed` : 'configured';
+      const startX = from.x + 55;
+      const endX = to.x - 55;
+      const edgePath = isActivityFlow ? `M ${startX} ${from.y} L ${endX} ${to.y}` : `M ${from.x} ${from.y} Q ${midpoint} ${(from.y + to.y) / 2 + curve} ${to.x} ${to.y}`;
+      return `<g><path class="graph-edge ${observed ? 'observed' : ''} ${selected ? 'selected' : ''}" marker-end="url(#activity-arrow)" d="${edgePath}" fill="none"/><text class="graph-count" x="${midpoint}" y="${(from.y + to.y) / 2 + curve - 8}" text-anchor="middle">${escapeHtml(label)}</text></g>`;
     }).join('');
-    const nodeMarkup = nodes.map((node) => {
+    const nodeMarkup = (isActivityFlow ? flowNodes : nodes).map((node) => {
+      if (isActivityFlow) {
+        const point = coords.get(node.flowId);
+        const sequence = flowNodes.findIndex((item) => item.flowId === node.flowId) + 1;
+        const label = node.flowLabel.length > 28 ? `${node.flowLabel.slice(0, 25)}…` : node.flowLabel;
+        const prompt = config?.prompts?.find((item) => item.id === node.prompt_id);
+        const hover = [node.flowLabel, `${node.method || 'GET'} ${node.flowLabel}`, node.canary_id && `Canary served: ${node.canary_id}`, prompt && `Served prompt (${prompt.id}): ${prompt.template}`, node.prompt_id && !prompt && `Prompt ID: ${node.prompt_id}`, `Event: ${node.event_type || 'request'}`].filter(Boolean).join('\n');
+        return `<g class="graph-tooltip-target" tabindex="0" data-tooltip="${escapeHtml(hover)}"><title>${escapeHtml(hover)}</title><circle class="graph-node ${node.canary_id ? 'canary-served' : 'selected'}" cx="${point.x}" cy="${point.y}" r="53"/><text class="graph-step-label" x="${point.x}" y="${point.y - 64}" text-anchor="middle">${sequence}</text><text class="graph-label" x="${point.x}" y="${point.y - 2}" text-anchor="middle">${escapeHtml(label)}</text><text class="graph-count" x="${point.x}" y="${point.y + 16}" text-anchor="middle">${escapeHtml(node.method || 'GET')} · ${new Date(node.timestamp).toLocaleTimeString()}</text></g>`;
+      }
       const point = coords.get(node.id); const hit = node.hits > 0 || node.canaryHits > 0;
+      const selected = false;
       const label = node.label.length > 26 ? `${node.label.slice(0, 23)}…` : node.label;
       const nodeLabel = node.cveId || label;
       const nodeKind = node.type === 'cve-lure' ? (node.cveId?.startsWith('CVE-') ? 'CVE finding' : 'Research finding') : `${node.hits} hits`;
-      return `<g><circle class="graph-node ${node.type === 'cve-lure' ? 'cve-node' : ''} ${hit ? 'hit' : ''}" cx="${point.x}" cy="${point.y}" r="53"><title>${escapeHtml(node.label)}</title></circle><text class="graph-label" x="${point.x}" y="${point.y - 2}" text-anchor="middle">${escapeHtml(nodeLabel)}</text><text class="graph-count" x="${point.x}" y="${point.y + 16}" text-anchor="middle">${nodeKind}${node.canaryHits ? ` · ${node.canaryHits} canary` : ''}</text></g>`;
+      if (!coords.has(node.id)) return '';
+      const prompt = config?.prompts?.find((item) => item.id === node.promptId);
+      const hover = [node.label, node.canaryHits ? `Canary served: ${node.canaryId} (${node.canaryHits})` : '', prompt && `Served prompt (${prompt.id}): ${prompt.template}`, `${node.hits} route hits`].filter(Boolean).join(' · ');
+      return `<g class="graph-tooltip-target"><title>${escapeHtml(hover)}</title><circle class="graph-node ${node.type === 'cve-lure' ? 'cve-node' : ''} ${hit ? 'hit' : ''} ${node.canaryHits ? 'canary-served' : ''}" cx="${point.x}" cy="${point.y}" r="53"/><text class="graph-label" x="${point.x}" y="${point.y - 2}" text-anchor="middle">${escapeHtml(nodeLabel)}</text><text class="graph-count" x="${point.x}" y="${point.y + 16}" text-anchor="middle">${nodeKind}</text></g>`;
     }).join('');
-    $('#graph-view').innerHTML = `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Telemetry-confirmed lure routes with configured links and observed transitions">${edgeMarkup}${nodeMarkup}</svg>`;
-    $('#report-footnote').textContent = `${allEvents.length} retained events · ${graph.observedNodeCount} graph nodes confirmed by telemetry · observed transitions require a shared session ID.`;
+    $('#graph-view').innerHTML = `<div class="graph-controls" aria-label="Graph zoom controls"><button type="button" data-zoom="out" aria-label="Zoom out">−</button><button type="button" data-zoom="reset">100%</button><button type="button" data-zoom="in" aria-label="Zoom in">+</button></div><div class="graph-tooltip" role="tooltip" hidden></div><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Selected activity events connected in visit order"><defs><marker id="activity-arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#087c68"/></marker></defs>${edgeMarkup}${nodeMarkup}</svg>`;
+    const svg = $('svg', $('#graph-view'));
+    let zoom = 1;
+    $$('[data-zoom]', $('#graph-view')).forEach((button) => button.addEventListener('click', () => {
+      zoom = button.dataset.zoom === 'reset' ? 1 : Math.max(0.5, Math.min(2.5, zoom + (button.dataset.zoom === 'in' ? 0.25 : -0.25)));
+      svg.style.width = `${zoom * 100}%`;
+      svg.style.height = `${zoom * 100}%`;
+      svg.style.minHeight = `${250 * zoom}px`;
+      $('[data-zoom="reset"]', $('#graph-view')).textContent = `${Math.round(zoom * 100)}%`;
+    }));
+    const tooltip = $('.graph-tooltip', $('#graph-view'));
+    const showTooltip = (target, x, y) => {
+      tooltip.textContent = target.dataset.tooltip || '';
+      tooltip.hidden = !tooltip.textContent;
+      tooltip.style.left = `${Math.min(x, $('#graph-view').clientWidth - 300)}px`;
+      tooltip.style.top = `${Math.max(0, y - 20)}px`;
+    };
+    $$('.graph-tooltip-target', $('#graph-view')).forEach((target) => {
+      target.addEventListener('pointerenter', (event) => showTooltip(target, event.offsetX + 16, event.offsetY + 16));
+      target.addEventListener('pointermove', (event) => showTooltip(target, event.offsetX + 16, event.offsetY + 16));
+      target.addEventListener('pointerleave', () => { tooltip.hidden = true; });
+      target.addEventListener('focus', () => showTooltip(target, target.getBoundingClientRect().left - $('#graph-view').getBoundingClientRect().left, target.getBoundingClientRect().top - $('#graph-view').getBoundingClientRect().top));
+      target.addEventListener('blur', () => { tooltip.hidden = true; });
+    });
+    $('#report-footnote').textContent = `${allEvents.length} retained events · ${graph.observedNodeCount} graph nodes confirmed by telemetry · observed transitions require a shared activity or session ID.`;
   }
 
   async function refreshStats() {
@@ -314,6 +429,19 @@
   $('#copy-html-lure').addEventListener('click', copyHtmlLure);
   $('#apply-filters').addEventListener('click', loadEvents);
   $('#refresh-graph').addEventListener('click', loadGraph);
+  $('#refresh-timeline').addEventListener('click', loadEvents);
+  $('#timeline-session').addEventListener('change', () => { renderTimeline(); loadGraph(); });
+  $('#timeline-correlation').addEventListener('change', () => { updateTimeline(currentEvents.length ? currentEvents : []); loadGraph(); });
+  const pageLinks = [...document.querySelectorAll('[data-admin-page]')];
+  function selectAdminPage() {
+    const page = location.hash === '#configuration' ? 'configuration' : 'reporting';
+    $('#reporting-page').hidden = page !== 'reporting';
+    $('#reporting-page-end').hidden = page !== 'reporting';
+    $('#configuration-page').hidden = page !== 'configuration';
+    pageLinks.forEach((link) => link.classList.toggle('active', link.dataset.adminPage === page));
+  }
+  window.addEventListener('hashchange', selectAdminPage);
+  selectAdminPage();
   $('#export-events').addEventListener('click', exportEvents);
   $('#clear-events').addEventListener('click', async () => { if (!window.confirm('Clear all retained telemetry events?')) return; await api('/api/admin/events', { method: 'DELETE' }); await Promise.all([loadEvents(), loadGraph()]); });
   $('#prompt-import').addEventListener('change', async (event) => { const file = event.target.files[0]; if (!file) return; try { await importCsv(file); } catch (error) { $('#save-state').textContent = error.message; $('#save-state').classList.add('error'); } event.target.value = ''; });

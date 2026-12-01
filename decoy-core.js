@@ -204,7 +204,11 @@ function requestTelemetry(request) {
     .filter(([name]) => !/^(?:authorization|cookie|set-cookie|proxy-authorization|x-api-key)$/i.test(name))
     .slice(0, 40)
     .map(([name, value]) => [String(name).toLowerCase().slice(0, 100), String(value).slice(0, 500)]));
-  return { ip_address: String(request?.socket?.remoteAddress || 'unknown').slice(0, 100), headers };
+  return {
+    ip_address: String(request?.socket?.remoteAddress || 'unknown').slice(0, 100), headers,
+    method: request?.method,
+    activity_id: request?.activityId,
+  };
 }
 
 module.exports = { CVE_LURES, DEFAULT_CONFIG, buildCvePrompt, buildHtmlSourceInjection, buildSyntheticHtmlPage, canonicalizeRequestPath, createDecoyHandler, injectHtmlSource, renderTemplate, requestTelemetry };

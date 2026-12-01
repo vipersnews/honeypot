@@ -17,6 +17,8 @@ const events = [];
 const rateBuckets = new Map();
 const sessions = new Map();
 const sessionCookieName = 'harborline_session';
+const activityCookieName = 'harborline_activity';
+const activitySecret = crypto.randomBytes(32);
 const protectedPages = new Set(['/balance', '/balance.html', '/transfer', '/transfer.html']);
 const publicFiles = new Set(['index.html', 'styles.css', 'app.js', 'balance.html', 'contact.html', 'branches.html', 'products.html', 'everyday-account.html', 'growth-saver.html', 'harborline-card.html', 'apply.html', 'apply.js', 'apply-page.css', 'transfer.html', 'transfer.js', 'admin.html', 'admin.js', 'admin.css', 'admin-lure.css', 'source-lure.js', 'robots.txt', 'manifest.json', 'prompts.csv']);
 const publicAliases = new Map([['/balance', 'balance.html'], ['/contact', 'contact.html'], ['/contact-us', 'contact.html'], ['/branches', 'branches.html'], ['/products', 'products.html'], ['/apply', 'apply.html'], ['/transfer', 'transfer.html']]);
@@ -220,14 +222,15 @@ function graphReport() {
   const routeIds = new Map([...config.routes, ...config.sourceRoutes].map((route) => [route.id, route]));
   const sessions = new Map();
   for (const event of events) {
-    if (!event.session_id || !event.route_id) continue;
-    const previous = sessions.get(event.session_id);
+    const activityId = event.session_id ? `session:${event.session_id}` : event.activity_id ? `browser:${event.activity_id}` : null;
+    if (!activityId || !event.route_id) continue;
+    const previous = sessions.get(activityId);
     if (previous && previous !== event.route_id) {
       const edge = edges.find((item) => item.from === previous && item.to === event.route_id);
       if (edge) edge.observed += 1;
       else if (routeIds.has(previous) && routeIds.has(event.route_id)) edges.push({ from: previous, to: event.route_id, observed: 1, inferred: true });
     }
-    sessions.set(event.session_id, event.route_id);
+    sessions.set(activityId, event.route_id);
   }
   const confirmedNodeIds = new Set(allNodes.filter((node) => node.hits > 0 || node.canaryHits > 0).map((node) => node.id));
   const telemetryConfirmed = confirmedNodeIds.size > 0;
@@ -274,6 +277,40 @@ function sessionCookie(value, maxAge = 60 * 60 * 8) {
   return `${sessionCookieName}=${encodeURIComponent(value)}; Max-Age=${maxAge}; Path=/; HttpOnly; SameSite=Lax`;
 }
 
+function activitySignature(id) {
+  return crypto.createHmac('sha256', activitySecret).update(id).digest('hex');
+}
+
+function trackActivity(request, response, pathname, userAgent) {
+  const relative = publicAliases.get(pathname) || (pathname === '/' ? 'index.html' : pathname.slice(1));
+  const isPage = publicFiles.has(relative) && relative.endsWith('.html');
+  if (!telemetryEnabled || pathname.startsWith('/api/admin/') || ['/admin', '/admin.html'].includes(pathname)
+    || (publicFiles.has(relative) && !isPage)) return;
+
+  const cookie = parseCookies(request)[activityCookieName] || '';
+  const [id, signature] = cookie.split('.');
+  if (/^[a-f0-9-]{36}$/.test(id) && /^[a-f0-9]{64}$/.test(signature || '')
+    && crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(activitySignature(id)))) {
+    request.activityId = id;
+  } else {
+    request.activityId = crypto.randomUUID();
+    const value = `${request.activityId}.${activitySignature(request.activityId)}`;
+    response.setHeader('set-cookie', `${activityCookieName}=${value}; Max-Age=28800; Path=/; HttpOnly; SameSite=Lax`);
+  }
+
+  response.on('finish', () => {
+    const status = response.statusCode;
+    if (request.decoyHandled && status < 400) return;
+    const type = status >= 400 ? 'request_failed' : status >= 300 ? 'redirect' : isPage ? 'page_view' : 'request_completed';
+    const redirectPath = type === 'redirect' ? String(response.getHeader('location') || '').split(/[?#]/, 1)[0] : undefined;
+    record({ ...requestTelemetry(request), event_type: type, path: pathname.slice(0, 240), request_id: request.id, user_agent: userAgent, status, redirect_path: redirectPath });
+  });
+}
+
+function withSessionCookie(response, cookie) {
+  return [cookie, response.getHeader('set-cookie')].filter(Boolean);
+}
+
 function redirect(response, location, headers = {}) {
   response.writeHead(302, { location, 'cache-control': 'no-store', ...headers });
   response.end();
@@ -310,6 +347,21 @@ function safeEventBody(body) {
   if (typeof body.product_id === 'string' && ['everyday-account', 'growth-saver', 'harborline-card'].includes(body.product_id)) result.product_id = body.product_id;
   if (typeof body.source_path === 'string' && /^\/(products|everyday-account|growth-saver|harborline-card)(\.html)?$/.test(body.source_path)) result.source_path = body.source_path;
   return result;
+}
+
+function safePostVariables(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return {};
+  const variables = {};
+  for (const [rawKey, rawValue] of Object.entries(body).slice(0, 40)) {
+    const key = String(rawKey).slice(0, 80);
+    if (/pass(word|code)?|secret|token|authorization|cookie|credential|^otp$|verification.?code/i.test(key)) {
+      variables[key] = '[redacted]';
+      continue;
+    }
+    const value = typeof rawValue === 'string' ? rawValue : (typeof rawValue === 'number' || typeof rawValue === 'boolean' ? String(rawValue) : '[complex value]');
+    variables[key] = value.slice(0, 300);
+  }
+  return variables;
 }
 
 function safeEventPath(value) {
@@ -385,6 +437,7 @@ function createStandaloneServer({ staticRoot = root } = {}) {
     const pathname = decodedPath.replace(/\\/g, '/');
     const userAgent = String(request.headers['user-agent'] || 'unknown').slice(0, 300);
     const session = getSession(request);
+    trackActivity(request, response, pathname, userAgent);
     const sourceMarker = new URL(request.url, 'http://localhost').searchParams.get('source_canary');
     if (['GET', 'HEAD'].includes(request.method) && sourceMarker === 'harborline-source-canary') {
       record({ ...requestTelemetry(request), event_type: 'html_source_canary', path: pathname.slice(0, 240), request_id: id, canary_id: sourceMarker, user_agent: userAgent });
@@ -404,7 +457,7 @@ function createStandaloneServer({ staticRoot = root } = {}) {
           : Object.fromEntries(new URLSearchParams(bodyText));
         const username = String(body.client_id || '').trim();
         const password = String(body.passcode || '');
-        record({ ...requestTelemetry(request), event_type: 'login_attempt', path: '/', request_id: id, user_agent: userAgent, field_lengths: { client_id: username.length, passcode: password.length } });
+        record({ ...requestTelemetry(request), event_type: 'login_attempt', path: '/', request_id: id, user_agent: userAgent, post_variables: safePostVariables(body), field_lengths: { client_id: username.length, passcode: password.length } });
         if (!/^\d{8}$/.test(username) || password.length < 6) return sendJson(response, 400, { accepted: false, error: 'invalid_synthetic_login', request_id: id });
         const existingSessionId = parseCookies(request)[sessionCookieName];
         const existingSession = existingSessionId && sessions.get(existingSessionId);
@@ -413,12 +466,12 @@ function createStandaloneServer({ staticRoot = root } = {}) {
         loginSession.attempts += 1;
         sessions.set(sessionId, loginSession);
         if (loginSession.attempts < loginSession.threshold) {
-          response.writeHead(401, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'set-cookie': sessionCookie(sessionId) });
+          response.writeHead(401, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'set-cookie': withSessionCookie(response, sessionCookie(sessionId)) });
           return response.end(JSON.stringify({ accepted: false, attempts: loginSession.attempts, request_id: id }));
         }
         loginSession.authenticated = true;
         record({ ...requestTelemetry(request), event_type: 'session_started', path: '/', request_id: id, user_agent: userAgent, session_id: sessionId });
-        response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'set-cookie': sessionCookie(sessionId) });
+        response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'set-cookie': withSessionCookie(response, sessionCookie(sessionId)) });
         return response.end(JSON.stringify({ accepted: true, redirect: safeReturnPath(body.return_to) }));
       } catch (error) { return sendJson(response, 400, { accepted: false, error: error.message, request_id: id }); }
     }
@@ -430,13 +483,13 @@ function createStandaloneServer({ staticRoot = root } = {}) {
         const allowedContactMethods = ['online', 'branch', 'phone'];
         const allowedTimeframes = ['now', 'soon', 'later'];
         if (!productId || !allowedGoals.includes(body.interest_goal) || !allowedContactMethods.includes(body.contact_method) || !allowedTimeframes.includes(body.timeframe)) return sendJson(response, 400, { accepted: false, error: 'incomplete_interest_form', request_id: id });
-        record({ ...requestTelemetry(request), event_type: 'product_interest_submitted', path: '/apply.html', request_id: id, user_agent: userAgent, product_id: productId, interest_goal: body.interest_goal, contact_method: body.contact_method, timeframe: body.timeframe, source_path: safeEventPath(body.source_path) });
+        record({ ...requestTelemetry(request), event_type: 'product_interest_submitted', path: '/apply.html', request_id: id, user_agent: userAgent, post_variables: safePostVariables(body), product_id: productId, interest_goal: body.interest_goal, contact_method: body.contact_method, timeframe: body.timeframe, source_path: safeEventPath(body.source_path) });
         return sendJson(response, 202, { accepted: telemetryEnabled, request_id: id });
       } catch (error) { return sendJson(response, 400, { accepted: false, error: error.message, request_id: id }); }
     }
     if (pathname === '/logout' && ['GET', 'POST'].includes(request.method)) {
       if (session) sessions.delete(session.id);
-      return redirect(response, '/#login', { 'set-cookie': sessionCookie('', 0) });
+      return redirect(response, '/#login', { 'set-cookie': withSessionCookie(response, sessionCookie('', 0)) });
     }
     if (protectedPages.has(pathname) && !session) {
       const returnTo = encodeURIComponent(pathname);
@@ -447,7 +500,7 @@ function createStandaloneServer({ staticRoot = root } = {}) {
     if (request.method === 'POST' && pathname === '/api/canary-event') {
       try {
         const body = JSON.parse(await readBody(request, 8192) || '{}');
-        record({ ...requestTelemetry(request), path: safeEventPath(body.path), request_id: id, user_agent: userAgent, ...safeEventBody(body), ...(session ? { session_id: session.id } : {}) });
+        record({ ...requestTelemetry(request), path: safeEventPath(body.path), request_id: id, user_agent: userAgent, ...safeEventBody(body), post_variables: safePostVariables(body), ...(session ? { session_id: session.id } : {}) });
         return sendJson(response, 202, { accepted: telemetryEnabled, request_id: id });
       } catch (error) { return sendJson(response, 400, { accepted: false, error: error.message, request_id: id }); }
     }
@@ -463,8 +516,8 @@ function createStandaloneServer({ staticRoot = root } = {}) {
       return sendJson(response, 405, { accepted: false, reason: 'simulation_mutations_disabled', request_id: id });
     }
 
-    const virtualResponse = handleDecoy(request, response, () => false);
-    if (virtualResponse) return;
+    request.decoyHandled = handleDecoy(request, response, () => false);
+    if (request.decoyHandled) return;
 
     if (request.method !== 'GET' && request.method !== 'HEAD') return sendJson(response, 405, { error: 'method_not_allowed' });
     if (pathname === '/admin' || pathname === '/admin.html' || pathname === '/admin.js' || pathname === '/admin.css') {
@@ -477,7 +530,10 @@ function createStandaloneServer({ staticRoot = root } = {}) {
     if (!filePath.startsWith(`${staticRoot}${path.sep}`)) return sendJson(response, 404, { error: 'not_found' });
     fs.stat(filePath, (error, stats) => {
       if (error || !stats.isFile()) return sendJson(response, 404, { error: 'not_found' });
-      if (session && protectedPages.has(pathname)) record({ ...requestTelemetry(request), event_type: 'authenticated_page_view', path: pathname, request_id: id, user_agent: userAgent, session_id: session.id });
+      if (session && protectedPages.has(pathname)) {
+        record({ ...requestTelemetry(request), event_type: 'authenticated_page_view', path: pathname, request_id: id, user_agent: userAgent, session_id: session.id, status: 200 });
+        request.decoyHandled = true;
+      }
       response.writeHead(200, { 'content-type': contentTypes[path.extname(filePath)] || 'application/octet-stream', 'x-request-id': id });
       if (request.method === 'HEAD') response.end(); else fs.createReadStream(filePath).pipe(response);
     });
