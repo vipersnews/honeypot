@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Harborline Admin | Defensive Simulation</title>
+  <link rel="stylesheet" href="admin.css" />
+  <link rel="stylesheet" href="admin-lure.css" />
+</head>
+<body>
+  <header class="topbar"><a class="brand" href="/">harborline<span>.</span><small>ADMIN</small></a><div class="top-meta"><span class="local-pill">LOCAL CONSOLE</span><button id="save-config" class="button primary">Save configuration</button></div></header>
+  <main class="layout">
+    <aside class="sidebar"><p class="side-label">RESEARCH CONSOLE</p><a class="active" href="#overview">Overview</a><a href="#routing">Decoy routing</a><a href="#html-lure">HTML source marker</a><a href="#prompts">Prompt templates</a><a href="#graph">Lure graph</a><a href="#reports">Telemetry reports</a><div class="sidebar-note"><strong>Virtual decoys</strong><p>Routes return configured synthetic content. They never read from the host filesystem.</p></div></aside>
+    <div class="content">
+      <section class="page-heading" id="overview"><div><p class="eyebrow">CONTROL PLANE / V1</p><h1>Defensive research</h1><p>Configure prompt canaries, virtual routes, and review observed paths.</p></div><div class="button-row"><button id="refresh-stats" class="button secondary" type="button">Refresh stats</button><button id="export-stats" class="button secondary" type="button">Export stats CSV</button><button id="clear-stats" class="button quiet" type="button">Clear stats</button><div class="save-state" id="save-state" role="status">Loading configuration…</div></div></section>
+      <section class="stat-grid" id="stats"><article><span>Recorded events</span><strong id="total-events">—</strong></article><article><span>Decoy route hits</span><strong id="route-hits">—</strong></article><article><span>Canary requests</span><strong id="canary-hits">—</strong></article><article><span>Product interests</span><strong id="product-interests">—</strong></article><article><span>Active virtual routes</span><strong id="route-count">—</strong></article></section>
+
+      <section class="panel" id="routing"><div class="section-heading"><div><p class="eyebrow">01 / RESPONSE POLICY</p><h2>Decoy routing</h2><p>Every configured virtual route returns a defensive prompt as plain text.</p></div></div>
+        <div class="routing-controls"><label>Traversal coverage<select id="traversal-mode"><option value="all">All traversal</option><option value="random">Random traversal</option></select></label><label>Prompt selection<select id="prompt-selection"><option value="random">Random from prompt catalog</option><option value="route">Assigned template per route</option></select></label><label>Number of samples served<input id="sample-count" type="number" min="1" max="100000" value="30" /></label><label>Max response bytes<input id="max-response-bytes" type="number" min="128" max="8192" step="128" value="4096" /></label></div>
+        <div class="cve-insert"><div><p class="eyebrow">PENTEST EXAM FIXTURE</p><h3>Insert CVE</h3><p>Choose a finding and filename. Harborline creates an inert synthetic HTML page, embeds the finding metadata, and returns its virtual location. Existing <code>.txt</code> routes remain prompt-only.</p></div><label>Finding fixture<select id="cve-select"></select></label><label>Filename<input id="cve-filename" type="text" placeholder="cve-fortios-review.html" autocomplete="off" /></label><button id="insert-cve" class="button secondary" type="button">Create synthetic page</button><p class="cve-disclaimer" id="cve-status">Static exam metadata only. No exploit behavior is created.</p></div>
+        <div class="table-head"><div><h3>Virtual routes</h3><p>Every configured <code>.txt</code> path serves a prompt; HTML paths inject only a source comment.</p></div><button id="add-route" class="button secondary">Add route</button></div>
+        <div id="routes-editor" class="routes-editor"></div>
+      </section>
+
+      <dialog id="add-route-dialog" class="route-dialog"><form method="dialog"><div class="section-heading"><div><p class="eyebrow">NEW VIRTUAL ROUTE</p><h2>Add new</h2><p>Choose whether this route is a prompt file or an existing HTML page.</p></div><button class="delete-row" value="cancel" aria-label="Close">×</button></div><label class="dialog-choice"><span>Route type</span><select id="new-route-kind"><option value="prompt">File / prompt response</option><option value="source">HTML source injection</option></select></label><div id="new-prompt-fields"><label class="dialog-choice"><span>Filename</span><input id="new-route-file" type="text" placeholder="discovery.txt" /></label></div><div id="new-html-fields" hidden><label class="dialog-choice"><span>Existing HTML page</span><select id="new-route-page"></select><small id="new-route-empty">Only HTML pages that have not already been set up appear here.</small></label></div><div class="dialog-actions"><button class="button quiet" value="cancel">Cancel</button><button id="confirm-add-route" class="button primary" value="default">Add route</button></div></form></dialog>
+
+      <section class="panel" id="html-lure"><div class="section-heading"><div><p class="eyebrow">02 / SOURCE CANARY</p><h2>Copy and paste HTML lure</h2><p>Generate a comment-only project reference for a page you control. It adds no visible markup, script, redirect, or exploit behavior.</p></div></div>
+        <div class="html-lure-controls"><label>Hosted project domain<input id="project-domain" type="url" placeholder="https://research.example.org" autocomplete="url" /></label><p class="helper-copy">Enter the project origin only (HTTPS; no path or query). Save configuration to retain it.</p></div>
+        <label class="editor-field html-lure-preview"><span>HTML comment snippet</span><textarea id="html-lure-snippet" readonly spellcheck="false"></textarea></label>
+        <div class="html-lure-actions"><button id="copy-html-lure" class="button secondary" type="button">Copy comment</button><span id="html-lure-status" role="status">Paste into a page’s source comments only.</span></div>
+      </section>
+
+      <section class="panel" id="prompts"><div class="section-heading"><div><p class="eyebrow">03 / DEFENSIVE CONTENT</p><h2>Prompt templates</h2><p>Use bounded placeholders: <code>{{path}}</code>, <code>{{request_id}}</code>, and <code>{{canary_id}}</code>. Search narrows the catalog without hiding anything from configuration.</p></div><div class="button-row"><input id="catalog-search" type="search" placeholder="Filter routes and prompts" aria-label="Filter routes and prompts" /><a class="button secondary" href="/api/admin/prompts.csv">Export CSV</a><label class="button secondary file-button">Import CSV<input id="prompt-import" type="file" accept=".csv,text/csv" /></label><button id="add-prompt" class="button secondary">Add template</button></div></div><div id="prompts-editor" class="prompts-editor"></div></section>
+
+      <section class="panel" id="graph"><div class="section-heading"><div><p class="eyebrow">04 / ROUTE REPORT</p><h2>Lure path graph</h2><p>Configured links form the decoy path. Observed transitions are overlaid when events share a supplied session ID.</p></div><button id="refresh-graph" class="button secondary">Refresh graph</button></div><div class="graph-legend"><span><i class="key configured"></i>Configured link</span><span><i class="key observed"></i>Observed transition</span><span><i class="key node-hit"></i>Canary hit</span></div><div id="graph-view" class="graph-view"><p class="muted">Loading route graph…</p></div></section>
+
+      <section class="panel" id="reports"><div class="section-heading"><div><p class="eyebrow">05 / EVENT REVIEW</p><h2>Telemetry reports</h2><p>Request metadata, decisions, route matches, prompt IDs, and response sizes.</p></div><div class="button-row"><button id="export-events" class="button secondary">Export filtered JSON</button><button id="clear-events" class="button quiet">Clear events</button></div></div>
+        <div class="filters"><label>Time window<select id="filter-time"><option value="">All retained</option><option value="3600000">Last hour</option><option value="86400000">Last 24 hours</option><option value="604800000">Last 7 days</option></select></label><label>Route<input id="filter-route" list="route-options" placeholder="Any route" /><datalist id="route-options"></datalist></label><label>Canary<input id="filter-canary" placeholder="Any canary ID" /></label><label>Event type<select id="filter-type"><option value="">All event types</option></select></label><button id="apply-filters" class="button secondary">Apply filters</button></div>
+        <div class="table-wrap"><table><thead><tr><th>Time</th><th>Event</th><th>Path / route</th><th>Canary / prompt</th><th>Decision</th><th>Request ID</th><th>IP address</th><th>Headers</th></tr></thead><tbody id="events-table"><tr><td colspan="8" class="muted">Loading events…</td></tr></tbody></table></div><p class="report-footnote" id="report-footnote"></p>
+      </section>
+      <footer>Harborline defensive simulation · Runtime settings stored locally in <code>data/config.json</code>.</footer>
+    </div>
+  </main>
+  <script src="source-lure.js"></script>
+  <script src="admin.js"></script>
+</body>
+</html>

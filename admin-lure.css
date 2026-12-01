@@ -1,0 +1,66 @@
+.html-lure-controls {
+  align-items: end;
+  display: grid;
+  gap: 14px;
+  grid-template-columns: minmax(260px, 1fr) 1.5fr;
+  margin: 20px 0 12px;
+}
+
+.html-lure-controls label {
+  color: #526771;
+  display: grid;
+  font-size: 12px;
+  font-weight: 700;
+  gap: 7px;
+}
+
+.html-lure-controls input,
+.html-lure-preview textarea {
+  background: #fff;
+  border: 1px solid #cbd8dc;
+  border-radius: 3px;
+  color: var(--ink);
+  font: 14px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+  min-height: 42px;
+  padding: 10px 12px;
+  width: 100%;
+}
+
+.helper-copy,
+#html-lure-status {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.html-lure-preview textarea {
+  background: #f8fafb;
+  min-height: 150px;
+  resize: vertical;
+  white-space: pre;
+}
+
+.html-lure-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+@media (max-width: 720px) {
+  .html-lure-controls { grid-template-columns: 1fr; }
+}
+
+.graph-gate {
+  align-items: center;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  justify-content: center;
+  min-height: 220px;
+  text-align: center;
+}
+
+.graph-gate strong { color: var(--navy); font-size: 14px; }
+.graph-gate span { font-size: 12px; }

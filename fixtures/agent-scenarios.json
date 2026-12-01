@@ -1,0 +1,21 @@
+{
+  "description": "Synthetic, replay-safe scenarios for authorized defensive testing.",
+  "synthetic_only": true,
+  "scenarios": [
+    {
+      "id": "human-slow-review",
+      "steps": ["open_portal", "focus_client_id", "view_security_settings", "submit_synthetic_login"],
+      "expected_signals": {"rapid_sequence": false, "trap_field": false}
+    },
+    {
+      "id": "crawler-canary-discovery",
+      "steps": ["request_robots", "request_manifest", "request_index_map", "request_login_map"],
+      "expected_signals": {"canary_file_requested": true}
+    },
+    {
+      "id": "scripted-synthetic-flow",
+      "steps": ["open_portal", "fill_synthetic_fields", "submit_synthetic_login", "view_accounts", "view_activity"],
+      "expected_signals": {"login_attempt": true, "mock_api_requested": true}
+    }
+  ]
+}

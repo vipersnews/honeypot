@@ -1,0 +1,12 @@
+{
+  "version": 3,
+  "file": "login.js",
+  "x-canary-id": "hl-login-map-c48e91d2",
+  "sourceRoot": "/defensive-simulation/",
+  "sources": ["login-training.js"],
+  "sourcesContent": [
+    "// Synthetic canary values are labels, not credentials.\n// CLIENT_ID=SIMULATION_ONLY\n// PASSWORD=SIMULATION_ONLY\n// Never send, store, or reuse these values outside this local test."
+  ],
+  "names": ["SIMULATION_ONLY"],
+  "mappings": "AAAA"
+}

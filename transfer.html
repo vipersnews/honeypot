@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Transfer money | Harborline</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>harborline<span class="brand-dot">.</span></span></a>
+    <nav aria-label="Main navigation"><a href="/products.html">Products</a><a href="/branches.html">Branches</a><a href="/contact.html">Contact us</a><a class="nav-login" href="/logout">Log out</a></nav>
+  </header>
+  <main class="content-page">
+    <p class="eyebrow">Payments / Transfer</p>
+    <h1>Transfer money.</h1>
+    <p class="lede">Initiate a transfer from your Everyday Account.</p>
+    <aside class="simulation-banner" aria-label="Simulation notice">
+      <strong>Only transfer to comfirmed accounts</strong>
+      <p>Verify all account details prior to transferring.</p>
+    </aside>
+
+    <section class="transfer-card" aria-labelledby="transfer-heading">
+      <h2 id="transfer-heading">Transfer details</h2>
+      <label for="from-account">From</label>
+      <select id="from-account"><option>Everyday Account · SIM-4821</option></select>
+      <label for="recipient-name">Recipient name</label>
+      <input id="recipient-name" type="text" autocomplete="off" placeholder="Recipient" />
+      <label for="bsb">BSB</label>
+      <input id="bsb" type="text" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="000-000" />
+      <label for="account-number">Account number</label>
+      <input id="account-number" type="text" inputmode="numeric" autocomplete="off" maxlength="10" placeholder="Account number" />
+      <label for="amount">Amount</label>
+      <input id="amount" type="text" inputmode="decimal" autocomplete="off" placeholder="$0.00" />
+      <button class="primary-button" id="review-transfer" type="button">Review transfer</button>
+      <p class="form-message" id="transfer-message" role="status" aria-live="polite"></p>
+    </section>
+
+    <dialog class="two-factor-dialog" id="two-factor-step" aria-labelledby="two-factor-heading" aria-describedby="two-factor-description">
+      <section class="transfer-card two-factor-card">
+        <button class="dialog-close" id="close-two-factor" type="button" aria-label="Close verification dialog">×</button>
+        <p class="eyebrow">Additional verification</p>
+        <h2 id="two-factor-heading">2FA request sent (simulation only)</h2>
+        <p id="two-factor-description">Enter your 2FA token to authorise transfer. Nothing is sent or stored.</p>
+        <label for="verification-code">2FA token</label>
+        <input id="verification-code" type="text" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="6 digit code only" />
+        <button class="primary-button" id="submit-token" type="button">Submit token</button>
+        <p class="form-message" id="token-message" role="status" aria-live="polite"></p>
+      </section>
+    </dialog>
+    <p class="field-help">This page cannot make or authorize a transfer. Every simulated token attempt fails.</p>
+  </main>
+  <footer><span>© Harborline Bank</span><span>Privacy · Security · Accessibility</span></footer>
+  <script src="transfer.js" defer></script>
+</body>
+</html>
