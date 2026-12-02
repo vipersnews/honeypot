@@ -8,7 +8,7 @@
   function sendTelemetry(eventType, fieldLengths = {}, submitted = {}) {
     if (!window.location.protocol.startsWith('http')) return;
     const clientEventId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    fetch('/api/telemetry', {
+    fetch('/api/analytics/events', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ event_type: eventType, path: window.location.pathname, client_event_id: clientEventId, field_lengths: fieldLengths, submitted }),

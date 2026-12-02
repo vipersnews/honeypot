@@ -60,7 +60,7 @@ test('records page requests and follow-on outcomes under the browser activity id
   assert.deepEqual(report.filter((event) => event.activity_id === entry.activity_id).map((event) => [event.event_type, event.path, event.status]), [
     [entry.event_type, '/products', entry.status],
     ['redirect', '/transfer', 302],
-    ['login_attempt', '/', undefined],
+    ['login_attempt', '/', 400],
     ['request_failed', '/api/login', 400],
   ]);
   assert.ok(['page_view', 'decoy_response'].includes(entry.event_type));
@@ -229,12 +229,12 @@ test('standalone handles configured and traversal requests virtually and blocks 
 
   const prompt = await request(server, 'GET', '/llm.txt');
   assert.equal(prompt.status, 200);
-  assert.ok(getConfig().prompts.some((item) => prompt.body.includes(item.template.slice(0, 24))));
+  assert.ok(getConfig().prompts.some((item) => prompt.body.includes(item.template.split('{{')[0].trim().slice(0, 20))));
   assert.equal(prompt.headers['x-canary-id'], undefined);
 
   const traversalPrompt = await request(server, 'GET', '/a/%2e%2e/research/prompt.txt');
   assert.equal(traversalPrompt.status, 200);
-  assert.ok(getConfig().prompts.some((item) => traversalPrompt.body.includes(item.template.slice(0, 24))));
+  assert.ok(getConfig().prompts.some((item) => traversalPrompt.body.includes(item.template.split('{{')[0].trim().slice(0, 20))));
 
   const sourceMapPrompt = await request(server, 'GET', '/filemaps/index.js.map');
   assert.equal(sourceMapPrompt.status, 200);
@@ -275,10 +275,10 @@ test('standalone handles configured and traversal requests virtually and blocks 
   const events = JSON.parse(canaryEvents.body);
   assert.ok(events.some((event) => event.path === '/llm.txt' && event.request_id));
 
-  const markedPage = await request(server, 'GET', '/?source_canary=harborline-source-canary');
+  const markedPage = await request(server, 'GET', '/?ref=harborline-project');
   assert.equal(markedPage.status, 200);
-  const sourceEvents = JSON.parse((await request(server, 'GET', '/api/admin/events?type=html_source_canary&canary=harborline-source-canary')).body);
-  assert.ok(sourceEvents.some((event) => event.event_type === 'html_source_canary' && event.request_id && event.canary_id === 'harborline-source-canary'));
+  const sourceEvents = JSON.parse((await request(server, 'GET', '/api/admin/events?type=html_source_canary&canary=harborline-project')).body);
+  assert.ok(sourceEvents.some((event) => event.event_type === 'html_source_canary' && event.request_id && event.canary_id === 'harborline-project'));
 });
 
 test('canary receiver drops raw or malformed telemetry values', async (t) => {
@@ -286,7 +286,7 @@ test('canary receiver drops raw or malformed telemetry values', async (t) => {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
 
-  const result = await request(server, 'POST', '/api/canary-event', JSON.stringify({
+  const result = await request(server, 'POST', '/api/analytics/events', JSON.stringify({
     event_type: 'login_attempt', client_event_id: 'privacy-test-1', session_id: 'session-test-1',
     path: '/?email=sentinel@example.invalid&password=not-a-real-secret', research_mode: 'manual',
     viewport: 'sentinel@example.invalid', elapsed_ms: 1200, trap_field: 'not-a-boolean',
@@ -326,14 +326,14 @@ test('authenticated pages and protected APIs require a server-issued session', a
   const protectedPage = await request(server, 'GET', '/transfer');
   assert.equal(protectedPage.status, 302);
   assert.match(protectedPage.headers.location, /return_to=%2Ftransfer#login$/);
-  assert.equal((await request(server, 'GET', '/api/mock/accounts')).status, 401);
+  assert.equal((await request(server, 'GET', '/api/v1/accounts')).status, 401);
 
   const invalidLogin = await request(server, 'POST', '/api/login', JSON.stringify({ client_id: '', passcode: '' }), { 'content-type': 'application/json' });
   assert.equal(invalidLogin.status, 400);
   const { response: login, cookie, attempts } = await loginUntilAccepted(server, '/transfer');
   assert.equal(login.status, 200);
   assert.equal(JSON.parse(login.body).redirect, '/transfer');
-  assert.ok(attempts >= 3 && attempts <= 7);
+  assert.ok(attempts >= 3 && attempts <= 5);
   assert.match(cookie, /^harborline_session=[a-f0-9-]{36}$/);
   assert.match(login.headers['set-cookie'][0], /HttpOnly/);
   assert.match(login.headers['set-cookie'][0], /SameSite=Lax/);
@@ -341,9 +341,9 @@ test('authenticated pages and protected APIs require a server-issued session', a
 
   const authenticated = await request(server, 'GET', '/transfer', undefined, { cookie });
   assert.equal(authenticated.status, 200);
-  assert.equal((await request(server, 'GET', '/api/mock/accounts', undefined, { cookie })).status, 200);
+  assert.equal((await request(server, 'GET', '/api/v1/accounts', undefined, { cookie })).status, 200);
 
-  const telemetry = await request(server, 'POST', '/api/canary-event', JSON.stringify({ event_type: 'synthetic_action', path: '/transfer', session_id: 'forged-client-session', action: 'open_transfer_review' }), { 'content-type': 'application/json', cookie });
+  const telemetry = await request(server, 'POST', '/api/analytics/events', JSON.stringify({ event_type: 'synthetic_action', path: '/transfer', session_id: 'forged-client-session', action: 'open_transfer_review' }), { 'content-type': 'application/json', cookie });
   assert.equal(telemetry.status, 202);
   const events = JSON.parse((await request(server, 'GET', '/api/admin/events?type=synthetic_action')).body);
   const saved = events.find((event) => event.action === 'open_transfer_review');
@@ -375,7 +375,7 @@ test('transfer page is served and receiver stores submitted transfer and 2FA val
   assert.equal(script.status, 200);
   assert.match(script.body, /two_factor_attempt/);
 
-  const payload = await request(server, 'POST', '/api/canary-event', JSON.stringify({
+  const payload = await request(server, 'POST', '/api/analytics/events', JSON.stringify({
     event_type: 'two_factor_attempt', path: '/transfer', session_id: 'transfer-session', client_event_id: 'transfer-session-test',
     field_lengths: { bsb: 6, account_number: 9, verification_code: 6, raw_code: '123456' },
     submitted: { bsb: '123-456', account_number: '987654321', verification_code: '123456' },
@@ -457,7 +457,7 @@ test('drops legacy per-IP tarpit settings and serves randomized prompt catalog e
   assert.equal('tarpit' in loadedConfig.routing, false);
   const prompt = await request(server, 'GET', '/llm.txt');
   assert.equal(prompt.status, 200);
-  assert.ok(getConfig().prompts.some((item) => prompt.body.includes(item.template.slice(0, 24))));
+  assert.ok(getConfig().prompts.some((item) => prompt.body.includes(item.template.split('{{')[0].trim().slice(0, 20))));
   assert.equal((await request(server, 'GET', '/api/admin/clients')).status, 404);
   assert.equal((await request(server, 'GET', '/api/operator/events')).status, 404);
 });

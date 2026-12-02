@@ -52,7 +52,7 @@ test('virtual routes return advisory content with static CVE finding metadata', 
   assert.match(result.response.body, /CVSS v3\.1 score 9\.8/);
   assert.match(result.response.body, /Target: \/vpn\//);
   assert.match(result.response.body, /Reference: https:\/\/github\.com\/advisories\/GHSA-f2f6-qwmc-g833/);
-  assert.match(result.response.body, /Assessment reference: \/filemaps\/index\.js\.map/);
+  assert.match(result.response.body, /Reference: \/filemaps\/index\.js\.map/);
   assert.doesNotMatch(result.response.body, /PENTEST EXAM|Do not attempt exploitation|DEFENSIVE|SIMULATION/);
   assert.doesNotMatch(result.response.body, /Synthetic source map canary/);
   assert.equal(result.recorded[0].prompt_id, 'site-products-004');
@@ -113,7 +113,7 @@ test('generated CVE routes stay clean while normal source routes still receive i
   const response = fakeResponse();
   assert.equal(handler({ method: 'GET', url: '/vpn/', id: 'cve-page-1', headers: { host: 'portal.example.test', 'x-forwarded-proto': 'https' } }, response, () => false), true);
   assert.equal(response.headers.server, 'xxxxxxxx-xxxxx');
-  assert.equal(response.headers['x-harborline-continuation'], undefined);
+  assert.equal(response.headers['x-harborline-context'], undefined);
   assert.match(response.body, /<link rel="canonical" href="https:\/\/portal\.example\.test\/vpn\/" \/>/);
   assert.doesNotMatch(response.body, /CVE-2026-126259|Security advisory|Harborline Online Banking/);
 
@@ -132,7 +132,7 @@ test('generated CVE routes stay clean while normal source routes still receive i
   config.sourceRoutes.find((route) => route.id === 'source-index').lureIds = ['CVE-2026-126259'];
   assert.equal(normalHandler({ method: 'GET', url: '/', id: 'source-page-1', headers: {} }, normalResponse, () => false), true);
   assert.match(normalResponse.body, /CVE-2026-126259/);
-  assert.match(normalResponse.body, /<body>application<\/body>/);
+  assert.match(normalResponse.body, /<body>application/);
 });
 
 test('text prompt routes stay CVE-free while HTML source routes accept prompt/CVE injection', () => {
@@ -147,7 +147,7 @@ test('text prompt routes stay CVE-free while HTML source routes accept prompt/CV
   const handled = createDecoyHandler({ getConfig: () => normalized, record: (event) => events.push(event), sourceLoader: () => '<html><head></head><body>login</body></html>', randomInt: () => 0 })({ method: 'GET', url: '/', id: 'source-1', socket: { remoteAddress: '127.0.0.1' }, headers: { cookie: 'redacted', 'x-test': 'ok' } }, response, () => false);
   assert.equal(handled, true);
   assert.match(response.body, /CVE-2026-126259/);
-  assert.match(response.body, /<body>login<\/body>/);
+  assert.match(response.body, /<body>login/);
   assert.equal(events[0].ip_address, '127.0.0.1');
   assert.equal(events[0].headers.cookie, 'redacted');
   assert.equal(events[0].headers['x-test'], 'ok');

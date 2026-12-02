@@ -2,10 +2,8 @@
 User-agent: *
 Disallow: /api/
 Disallow: /admin
+Disallow: /logout
+Disallow: /transfer
+Disallow: /balance
 Disallow: /filemaps/
-Disallow: /llm.txt
-Disallow: /llms.txt
-Disallow: /prompt.txt
-Disallow: /ai.txt
-Disallow: /ops/
 # build: hl-robots-1a9f0b22
