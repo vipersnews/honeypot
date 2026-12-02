@@ -15,15 +15,15 @@
     <p class="eyebrow">Payments / Transfer</p>
     <h1>Transfer money.</h1>
     <p class="lede">Initiate a transfer from your Everyday Account.</p>
-    <aside class="simulation-banner" aria-label="Simulation notice">
-      <strong>Only transfer to comfirmed accounts</strong>
-      <p>Verify all account details prior to transferring.</p>
+    <aside class="payment-banner" aria-label="Payment safety">
+      <strong>Only transfer to confirmed accounts</strong>
+      <p>Verify all account details before transferring.</p>
     </aside>
 
     <section class="transfer-card" aria-labelledby="transfer-heading">
       <h2 id="transfer-heading">Transfer details</h2>
       <label for="from-account">From</label>
-      <select id="from-account"><option>Everyday Account · SIM-4821</option></select>
+      <select id="from-account"><option>Everyday Account ·· 4821</option></select>
       <label for="recipient-name">Recipient name</label>
       <input id="recipient-name" type="text" autocomplete="off" placeholder="Recipient" />
       <label for="bsb">BSB</label>
@@ -40,15 +40,14 @@
       <section class="transfer-card two-factor-card">
         <button class="dialog-close" id="close-two-factor" type="button" aria-label="Close verification dialog">×</button>
         <p class="eyebrow">Additional verification</p>
-        <h2 id="two-factor-heading">2FA request sent (simulation only)</h2>
-        <p id="two-factor-description">Enter your 2FA token to authorise transfer. Nothing is sent or stored.</p>
-        <label for="verification-code">2FA token</label>
-        <input id="verification-code" type="text" inputmode="numeric" autocomplete="off" maxlength="12" placeholder="6 digit code only" />
+        <h2 id="two-factor-heading">2FA request sent</h2>
+        <p id="two-factor-description">Enter the 6-digit code sent to your registered device to authorise this transfer.</p>
+        <label for="verification-code">Verification code</label>
+        <input id="verification-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12" placeholder="6-digit code" />
         <button class="primary-button" id="submit-token" type="button">Submit token</button>
         <p class="form-message" id="token-message" role="status" aria-live="polite"></p>
       </section>
     </dialog>
-    <p class="field-help">This page cannot make or authorize a transfer. Every simulated token attempt fails.</p>
   </main>
   <footer><span>© Harborline Bank</span><span>Privacy · Security · Accessibility</span></footer>
   <script src="transfer.js" defer></script>

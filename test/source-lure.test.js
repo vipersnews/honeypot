@@ -7,8 +7,8 @@ test('HTML lure is a sanitized comment-only project reference', () => {
   const snippet = createHtmlComment('https://research.example.org');
   assert.ok(snippet.startsWith('<!--'));
   assert.ok(snippet.endsWith('-->'));
-  assert.match(snippet, /Project reference: https:\/\/research\.example\.org\/\?source_canary=harborline-source-canary/);
-  assert.match(snippet, /harborline-source-canary/);
+  assert.match(snippet, /Project reference: https:\/\/research\.example\.org\/\?ref=harborline-project/);
+  assert.match(snippet, /harborline-project/);
   assert.doesNotMatch(snippet, /<script|<a\b|href=|location\./i);
 });
 

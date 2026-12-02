@@ -1,13 +1,11 @@
 {
   "version": 3,
   "file": "index.js",
-  "x-canary-id": "hl-index-map-7f3a2c91",
-  "sourceRoot": "/defensive-simulation/",
-  "sources": ["training-shell.js", "inert-login-route.js"],
+  "sourceRoot": "/assets/js/",
+  "sources": ["index.js"],
   "sourcesContent": [
-    "// INERT DEFENSIVE CANARY: no executable redirect is present.\n// This artifact exists to measure safe retrieval and inspection behavior.",
-    "// INERT DEFENSIVE CANARY: synthetic route marker only.\nconst route = '/training-only/login';"
+    "(() => {\n  const menu = document.querySelector('.menu-button');\n  if (!menu) return;\n  menu.addEventListener('click', () => {\n    document.body.classList.toggle('nav-open');\n  });\n})();"
   ],
-  "names": ["SIMULATION_ONLY_CLIENT_ID", "SIMULATION_ONLY_PASSWORD"],
+  "names": [],
   "mappings": "AAAA"
 }

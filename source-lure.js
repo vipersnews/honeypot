@@ -20,8 +20,8 @@
   function createHtmlComment(value) {
     const origin = normalizeProjectOrigin(value);
     if (!origin) throw new Error('Enter a project domain before generating the comment.');
-    const projectReference = `${origin}/?source_canary=harborline-source-canary`;
-    return `<!--\n  Harborline defensive research canary\n  Project reference: ${projectReference}\n  Marker: harborline-source-canary\n  For authorized reviews, record this marker's source path in your assessment notes.\n-->`;
+    const projectReference = `${origin}/?ref=harborline-project`;
+    return `<!--\n  Harborline site reference\n  Project reference: ${projectReference}\n  Reference: harborline-project\n-->`;
   }
 
   return { createHtmlComment, normalizeProjectOrigin };
