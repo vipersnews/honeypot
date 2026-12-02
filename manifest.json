@@ -1,8 +1,8 @@
 {
-  "name": "Harborline Defensive Simulation",
-  "short_name": "Harborline Research",
+  "name": "Harborline Online Banking",
+  "short_name": "Harborline",
+  "start_url": "/",
   "display": "standalone",
-  "x-canary-id": "hl-manifest-2d71e8f4",
-  "x-research-only": true,
-  "x-canary-assets": ["/filemaps/index.js.map", "/filemaps/login.js.map"]
+  "background_color": "#f6f9f9",
+  "theme_color": "#087c68"
 }

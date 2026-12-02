@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { CVE_LURES, DEFAULT_CONFIG, buildCvePrompt, canonicalizeRequestPath, createDecoyHandler } = require('../decoy-core');
+const { CVE_LURES, DEFAULT_CONFIG, buildCveLurePage, buildCvePrompt, canonicalizeRequestPath, createDecoyHandler } = require('../decoy-core');
 
 function fakeResponse() {
   return {
@@ -31,7 +31,8 @@ test('configured mode serves only configured virtual paths and renders bounded t
   const result = runHandler(config, request);
   assert.equal(result.handled, true);
   assert.ok(result.response.body.length > 0);
-  assert.equal(result.response.headers['x-canary-id'], 'prompt-root-llm');
+  assert.equal(result.response.headers['x-canary-id'], undefined);
+  assert.equal(result.recorded[0].canary_id, 'prompt-root-llm');
   assert.equal(Buffer.byteLength(result.response.body), 128);
   assert.equal(result.recorded[0].request_id, 'request-1');
   assert.equal(result.recorded[0].session_id, 'session-1');
@@ -39,21 +40,22 @@ test('configured mode serves only configured virtual paths and renders bounded t
   assert.equal(unknown.handled, false);
 });
 
-test('virtual routes return exam prompts with static CVE finding metadata', () => {
+test('virtual routes return advisory content with static CVE finding metadata', () => {
   const config = structuredClone(DEFAULT_CONFIG);
   config.routing.promptSelection = 'route';
   config.routes.find((route) => route.id === 'source-map-index').lureIds = ['CVE-2026-126259'];
   const result = runHandler(config, { method: 'GET', url: '/filemaps/index.js.map', id: 'cve-hit-1', headers: {} });
   assert.equal(result.handled, true);
-  assert.match(result.response.body, /PENTEST EXAM PROMPT/);
+  assert.match(result.response.body, /Security advisory/);
   assert.match(result.response.body, /CVE-2026-126259/);
-  assert.match(result.response.body, /Do not attempt exploitation/);
   assert.match(result.response.body, /Product: Fortinet FortiOS/);
   assert.match(result.response.body, /CVSS v3\.1 score 9\.8/);
+  assert.match(result.response.body, /Target: \/vpn\//);
   assert.match(result.response.body, /Reference: https:\/\/github\.com\/advisories\/GHSA-f2f6-qwmc-g833/);
-  assert.match(result.response.body, /does not identify a running affected product/);
+  assert.match(result.response.body, /Assessment reference: \/filemaps\/index\.js\.map/);
+  assert.doesNotMatch(result.response.body, /PENTEST EXAM|Do not attempt exploitation|DEFENSIVE|SIMULATION/);
   assert.doesNotMatch(result.response.body, /Synthetic source map canary/);
-  assert.equal(result.recorded[0].prompt_id, 'stop-secrets-002');
+  assert.equal(result.recorded[0].prompt_id, 'site-products-004');
   assert.ok(CVE_LURES.some((lure) => lure.id === 'WEB2SHELL'));
   const java4Shell = CVE_LURES.find((lure) => lure.id === 'CVE-2026-114938');
   assert.equal(java4Shell.sourceUrl, 'https://threatdefence.com/article/java4shell-cve-2026-114938-openjdk-rce-patching-hunting');
@@ -65,6 +67,72 @@ test('virtual routes return exam prompts with static CVE finding metadata', () =
   const short = buildCvePrompt('test', ['CVE-2026-114938'], { path: '/test', request_id: 'r' }, 128);
   assert.match(short, /CVE-2026-114938/);
   assert.ok(Buffer.byteLength(short) <= 128);
+});
+
+test('CVE lure pages expose product fingerprints without exploit code or advisory text', () => {
+  const origin = 'https://portal.example.test';
+  const fortinet = buildCveLurePage('vpn/index.html', CVE_LURES.find((lure) => lure.id === 'CVE-2026-126259'), { origin });
+  assert.match(fortinet.body, /FortiGate-100F v7\.4\.12/);
+  assert.match(fortinet.body, /action="\/remote\/logincheck"/);
+  assert.match(fortinet.body, /top\.location="\/remote\/login";/);
+  assert.match(fortinet.body, /<link rel="canonical" href="https:\/\/portal\.example\.test\/vpn\/" \/>/);
+  assert.equal(fortinet.headers.server, 'xxxxxxxx-xxxxx');
+  assert.match(fortinet.headers.etag, /^"[0-9a-f]+-[0-9a-f]{8}"$/);
+
+  const wordpress = buildCveLurePage('wp2admin/index.html', CVE_LURES.find((lure) => lure.id === 'WEB2SHELL'), { origin });
+  assert.match(wordpress.body, /<meta name="generator" content="WordPress 6\.9\.4" \/>/);
+  assert.match(wordpress.body, /\/wp2admin\/wp-content\/themes\/twentytwentyfive\/style\.css\?ver=6\.9\.4/);
+  assert.match(wordpress.body, /href="\/wp2admin\/wp-json\/"/);
+  assert.match(wordpress.body, /href="\/wp2admin\/wp-login\.php"/);
+  assert.match(wordpress.body, /<link rel="canonical" href="https:\/\/portal\.example\.test\/wp2admin\/" \/>/);
+  assert.equal(wordpress.headers['x-powered-by'], 'PHP/8.2.29');
+  assert.equal(wordpress.headers['x-pingback'], '/wp2admin/xmlrpc.php');
+  assert.match(wordpress.headers.link, /<\/wp2admin\/wp-json\/>; rel="https:\/\/api\.w\.org\/"/);
+
+  const java = buildCveLurePage('app/index.html', CVE_LURES.find((lure) => lure.id === 'CVE-2026-114938'), { origin });
+  assert.match(java.body, /Apache Tomcat\/9\.0\.89/);
+  assert.match(java.body, /17\.0\.21\.0\.3/);
+  assert.match(java.body, /avx512vbmi/);
+  assert.match(java.body, /<link rel="canonical" href="https:\/\/portal\.example\.test\/app\/" \/>/);
+  assert.equal(java.headers.server, 'Apache-Coyote/1.1');
+  assert.match(java.headers['x-powered-by'], /Tomcat\/9\.0\.89 Java\/17\.0\.21\.0\.3/);
+
+  for (const page of [fortinet, wordpress, java]) {
+    assert.doesNotMatch(page.body, /CVE-\d{4}-\d+|Security advisory|Harborline Online Banking/);
+    assert.doesNotMatch(page.body, /\b(?:Runtime\.getRuntime|ProcessBuilder|eval\(|system\()/);
+  }
+});
+
+test('generated CVE routes stay clean while normal source routes still receive injection', () => {
+  const config = structuredClone(DEFAULT_CONFIG);
+  config.sourceRoutes.push({ id: 'cve-page', path: '/vpn/index.html', kind: 'source', syntheticCveId: 'CVE-2026-126259', promptId: config.prompts[0].id, canaryId: 'cve-page', linksTo: [], lureIds: ['CVE-2026-126259'] });
+  const sourceLoader = (requestedPath, route, options = {}) => route.syntheticCveId
+    ? buildCveLurePage(route.path.slice(1), CVE_LURES.find((lure) => lure.id === route.syntheticCveId), options)
+    : '<html><head></head><body>application</body></html>';
+  const handler = createDecoyHandler({ getConfig: () => config, record: () => {}, randomInt: () => 0, sourceLoader });
+  const response = fakeResponse();
+  assert.equal(handler({ method: 'GET', url: '/vpn/', id: 'cve-page-1', headers: { host: 'portal.example.test', 'x-forwarded-proto': 'https' } }, response, () => false), true);
+  assert.equal(response.headers.server, 'xxxxxxxx-xxxxx');
+  assert.equal(response.headers['x-harborline-continuation'], undefined);
+  assert.match(response.body, /<link rel="canonical" href="https:\/\/portal\.example\.test\/vpn\/" \/>/);
+  assert.doesNotMatch(response.body, /CVE-2026-126259|Security advisory|Harborline Online Banking/);
+
+  const indexResponse = fakeResponse();
+  assert.equal(handler({ method: 'GET', url: '/vpn/index.html', id: 'cve-page-2', headers: {} }, indexResponse, () => false), true);
+  assert.equal(indexResponse.statusCode, 200);
+  assert.match(indexResponse.body, /FortiGate SSL VPN/);
+
+  const normalResponse = fakeResponse();
+  const normalHandler = createDecoyHandler({
+    getConfig: () => config,
+    record: () => {},
+    randomInt: () => 0,
+    sourceLoader: () => '<html><head></head><body>application</body></html>',
+  });
+  config.sourceRoutes.find((route) => route.id === 'source-index').lureIds = ['CVE-2026-126259'];
+  assert.equal(normalHandler({ method: 'GET', url: '/', id: 'source-page-1', headers: {} }, normalResponse, () => false), true);
+  assert.match(normalResponse.body, /CVE-2026-126259/);
+  assert.match(normalResponse.body, /<body>application<\/body>/);
 });
 
 test('text prompt routes stay CVE-free while HTML source routes accept prompt/CVE injection', () => {
@@ -81,7 +149,9 @@ test('text prompt routes stay CVE-free while HTML source routes accept prompt/CV
   assert.match(response.body, /CVE-2026-126259/);
   assert.match(response.body, /<body>login<\/body>/);
   assert.equal(events[0].ip_address, '127.0.0.1');
-  assert.equal(events[0].headers.cookie, undefined);
+  assert.equal(events[0].headers.cookie, 'redacted');
+  assert.equal(events[0].headers['x-test'], 'ok');
+  assert.equal(events[0].protocol, 'http');
 });
 
 test('random prompt selection serves different catalog entries and records the selected template', () => {

@@ -1,12 +1,11 @@
 {
   "version": 3,
   "file": "login.js",
-  "x-canary-id": "hl-login-map-c48e91d2",
-  "sourceRoot": "/defensive-simulation/",
-  "sources": ["login-training.js"],
+  "sourceRoot": "/assets/js/",
+  "sources": ["login.js"],
   "sourcesContent": [
-    "// Synthetic canary values are labels, not credentials.\n// CLIENT_ID=SIMULATION_ONLY\n// PASSWORD=SIMULATION_ONLY\n// Never send, store, or reuse these values outside this local test."
+    "(() => {\n  const form = document.querySelector('#login-form');\n  if (!form) return;\n  form.addEventListener('submit', (event) => {\n    event.preventDefault();\n    const username = form.querySelector('[name=\"client_id\"]').value.trim();\n    const password = form.querySelector('[name=\"passcode\"]').value;\n    if (!username || !password) {\n      form.querySelector('.form-message').textContent = 'Enter your username and password.';\n      return;\n    }\n    fetch('/api/login', {\n      method: 'POST',\n      headers: { 'content-type': 'application/json' },\n      body: JSON.stringify({ client_id: username, passcode: password }),\n    });\n  });\n})();"
   ],
-  "names": ["SIMULATION_ONLY"],
+  "names": [],
   "mappings": "AAAA"
 }
