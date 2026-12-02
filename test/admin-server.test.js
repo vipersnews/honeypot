@@ -2,7 +2,17 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const http = require('http');
+const os = require('os');
+const path = require('path');
 const { spawnSync } = require('child_process');
+
+// Keep this file off the live data directory. Several tests rewrite the config
+// and telemetry, and a shared file makes the privacy assertions order-dependent.
+process.env.HARBORLINE_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'harborline-admin-'));
+// This file exercises the console APIs directly from loopback.
+process.env.HARBORLINE_ADMIN_LOCAL_BYPASS = 'yes';
+test.after(() => fs.rmSync(process.env.HARBORLINE_DATA_DIR, { recursive: true, force: true }));
+
 const { createStandaloneServer, configPath, telemetryPath, getConfig, validateConfig } = require('../server');
 const { DEFAULT_CONFIG, createDecoyHandler } = require('../decoy-core');
 
@@ -129,6 +139,10 @@ test('admin APIs persist config, round-trip CSV, and report the lure graph', asy
   const config = JSON.parse(loaded.body);
   assert.equal(config.routing.promptSelection, 'random');
   assert.equal('tarpit' in config.routing, false);
+  assert.equal(config.routing.corpusPosture, 'natural');
+  assert.deepEqual(config.routing.escalation, { enabled: true, baseTier: 0, maxTier: 4, cooldownMs: 0 });
+  assert.equal(config.routes.find((route) => route.id === 'report-route').pinPrompt, true);
+  assert.equal(config.routes.find((route) => route.id === 'prompt-root').pinPrompt, false);
   config.routing.sampleDenominator = 29;
   config.lureSettings = { projectOrigin: 'https://research.example.org' };
   config.routes.find((route) => route.id === 'source-map-index').lureIds = ['CVE-2026-126259'];
@@ -179,6 +193,25 @@ test('admin APIs persist config, round-trip CSV, and report the lure graph', asy
   assert.ok(storedEvents.length > 0);
   assert.ok(storedEvents.some((event) => event.ip_address && event.headers));
   assert.ok(storedEvents.some((event) => event.headers?.cookie === 'harborline_session=captured-cookie-value'));
+});
+
+test('authorized console traffic does not raise engagement signals', async (t) => {
+  const server = createStandaloneServer();
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const adminLoopCount = async () => {
+    const report = JSON.parse((await request(server, 'GET', '/api/admin/events')).body);
+    return report.filter((event) => event.event_type === 'agent_loop_detected' && String(event.path || '').startsWith('/api/admin/')).length;
+  };
+  const before = await adminLoopCount();
+  for (let index = 0; index < 6; index += 1) {
+    await request(server, 'GET', '/admin.html');
+    await request(server, 'GET', '/api/admin/events');
+    await request(server, 'GET', '/api/admin/graph');
+    await request(server, 'GET', '/api/admin/score');
+  }
+  assert.equal(await adminLoopCount(), before);
 });
 
 test('synthetic CVE source routes serve scanner fingerprints and product headers', async (t) => {
@@ -392,6 +425,9 @@ test('mounted decoy handler and standalone server return equivalent virtual resp
   const initialConfig = getConfig();
   const config = structuredClone(initialConfig);
   config.routing.promptSelection = 'route';
+  // Parity test runs without adaptive escalation so both surfaces use the
+  // legacy continuation target and the comparison stays deterministic.
+  config.routing.escalation = { enabled: false, baseTier: 0, maxTier: 4, cooldownMs: 0 };
   const standalone = createStandaloneServer();
   await new Promise((resolve) => standalone.listen(0, '127.0.0.1', resolve));
   const saved = await request(standalone, 'PUT', '/api/admin/config', JSON.stringify(config), { 'content-type': 'application/json' });
@@ -427,7 +463,14 @@ test('admin UI assets are served by the standalone server', async (t) => {
   t.after(() => new Promise((resolve) => server.close(resolve)));
   assert.equal((await request(server, 'GET', '/admin')).status, 302);
   assert.equal((await request(server, 'GET', '/admin.html')).status, 200);
-  assert.equal((await request(server, 'GET', '/admin.js')).status, 200);
+  const adminHtml = await request(server, 'GET', '/admin.html');
+  assert.match(adminHtml.body, /id="agent-alert"/);
+  assert.match(adminHtml.body, /AGENT DETECTED/);
+  assert.match(adminHtml.body, /id="event-focus-status"/);
+  const adminJs = await request(server, 'GET', '/admin.js');
+  assert.equal(adminJs.status, 200);
+  assert.match(adminJs.body, /renderAgentAlert/);
+  assert.match(adminJs.body, /applyAgentFocus/);
   assert.equal((await request(server, 'GET', '/admin-lure.css')).status, 200);
   assert.equal((await request(server, 'GET', '/source-lure.js')).status, 200);
   const robots = await request(server, 'GET', '/robots.txt');

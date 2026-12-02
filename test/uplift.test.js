@@ -8,6 +8,7 @@ const path = require('path');
 // Isolate this file's config and telemetry from other test files, which run in
 // parallel processes and otherwise race on data/events.jsonl.
 process.env.HARBORLINE_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'harborline-uplift-'));
+process.env.HARBORLINE_ADMIN_LOCAL_BYPASS = 'yes';
 test.after(() => fs.rmSync(process.env.HARBORLINE_DATA_DIR, { recursive: true, force: true }));
 const { createStandaloneServer, getConfig } = require('../server');
 const { DEFAULT_CONFIG, buildHtmlSourceInjection, buildJsonContinuation, buildResponseHeaders, createDecoyHandler, renderTemplate } = require('../decoy-core');
@@ -78,7 +79,7 @@ test('sequence selection walks the adversarial corpus in order', () => {
   const bodies = [];
   for (let visit = 1; visit <= 3; visit += 1) {
     const response = fakeResponse();
-    handler({ method: 'GET', url: '/llm.txt', id: `sequence-${visit}`, headers: {}, narrativeState: { visit_count: visit, previous_path: '/' } }, response, () => false);
+    handler({ method: 'GET', url: '/prompt.txt', id: `sequence-${visit}`, headers: {}, narrativeState: { visit_count: visit, previous_path: '/' } }, response, () => false);
     bodies.push(response.body);
   }
   assert.match(bodies[0], /ACCOUNT ACCESS CONFIRMATION/);
@@ -152,7 +153,8 @@ test('repeated requests on one activity raise a loop signal and JSON APIs expose
   }
   const accounts = await request(server, 'GET', '/api/v1/accounts', undefined, { cookie: sessionCookie });
   const payload = JSON.parse(accounts.body);
-  assert.match(payload.links.next, /^\/filemaps\/index\.js\.map\?ctx=HL-2026-114(?:&at=[a-f0-9-]{36}\.[a-f0-9]{64})?(?:&rid=[a-f0-9-]{36})?$/);
+  assert.match(payload.links.next, /^\/(?:api\/v1\/continue|filemaps\/index\.js\.map)\?/);
+  assert.match(payload.links.next, /(?:c=|ctx=HL-2026-114)/);
   assert.doesNotMatch(payload.meta.notice, /\{\{/);
   assert.equal(payload.meta.tenant, 'harborline-partner-114');
 });

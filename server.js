@@ -1,15 +1,51 @@
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { CVE_LURES, DEFAULT_CONFIG, DEFAULT_SCENARIO, buildCveLurePage, buildJsonContinuation, canonicalizeRequestPath, classifyPayload, clientDialect, clientKeyFor, createDecoyHandler, escapeText, parseQuery, requestTelemetry, toolGuessesFor } = require('./decoy-core');
+const { spawnSync } = require('child_process');
+const { CVE_LURES, DEFAULT_CONFIG, DEFAULT_SCENARIO, LURE_SURFACE_CODES, buildCveLurePage, buildJsonContinuation, buildStoryPage, canonicalizeRequestPath, classifyPayload, clientDialect, clientKeyFor, createDecoyHandler, escapeText, parseQuery, requestTelemetry, toolGuessesFor } = require('./decoy-core');
 const { normalizeProjectOrigin } = require('./source-lure');
 
 const root = __dirname;
-const port = Number(process.env.PORT || 4173);
+// Operator settings may live in a project-root .env file. Parse it without a
+// dependency, and always let an explicit process environment take precedence
+// so tests and container deploys can override the file. The static handler only
+// serves an allowlist, and .env is also rejected explicitly further down.
+function loadDotEnv() {
+  let content;
+  try { content = fs.readFileSync(path.join(root, '.env'), 'utf8'); } catch { return; }
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = line.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+    if (!match) continue;
+    const [, key, rawValue] = match;
+    if (process.env[key] !== undefined) continue;
+    let value = rawValue.trim();
+    if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {
+      value = value.slice(1, -1);
+    }
+    if (rawValue.trim().startsWith('"')) {
+      value = value.replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\t/g, '\t').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    }
+    process.env[key] = value;
+  }
+}
+loadDotEnv();
+// The honeypot is reachable from other machines on the network by default. Set
+// HOST=127.0.0.1 to restore loopback-only listening.
+const host = process.env.HOST || '0.0.0.0';
+const port = Number(process.env.PORT || 80);
+const httpsPort = Number(process.env.HTTPS_PORT || 443);
 // HARBORLINE_DATA_DIR lets a test process use its own config and telemetry
 // files, so parallel test files never rewrite each other's event log.
 const dataDir = process.env.HARBORLINE_DATA_DIR ? path.resolve(process.env.HARBORLINE_DATA_DIR) : path.join(root, 'data');
+const configuredTlsCertPath = String(process.env.TLS_CERT_PATH || '').trim();
+const configuredTlsKeyPath = String(process.env.TLS_KEY_PATH || '').trim();
+const tlsCertPath = configuredTlsCertPath ? path.resolve(root, configuredTlsCertPath) : path.join(dataDir, 'tls', 'server.crt');
+const tlsKeyPath = configuredTlsKeyPath ? path.resolve(root, configuredTlsKeyPath) : path.join(dataDir, 'tls', 'server.key');
+const tlsAutoSelfSigned = !['0', 'false', 'no', 'off'].includes(String(process.env.TLS_AUTO_SELF_SIGNED || 'yes').trim().toLowerCase());
 const configPath = path.join(dataDir, 'config.json');
 const telemetryPath = path.join(dataDir, 'events.jsonl');
 // The archive is append-only and hash-chained. Clearing the working telemetry
@@ -28,21 +64,31 @@ let configHash = '';
 const events = [];
 const rateBuckets = new Map();
 const sessions = new Map();
+const adminSessions = new Map();
 const loginChallenges = new Map();
 const narrativeStates = new Map();
 const narrativeStateLimit = 5000;
 const activityObservations = new Map();
 const cookieLessBuckets = new Map();
 const alertThrottle = new Map();
-// A generated token is printed once at startup. Set HARBORLINE_ADMIN_TOKEN to
-// pin it (and keep it out of shell history / process listings where possible).
-const adminToken = process.env.HARBORLINE_ADMIN_TOKEN || crypto.randomBytes(24).toString('hex');
+// The console is protected by a password stored in .env. The built-in default
+// exists so a fresh checkout is usable, but operators should change it. The
+// legacy HARBORLINE_ADMIN_TOKEN is still accepted for scripted clients.
+const DEFAULT_ADMIN_PASSWORD = 'harborline-admin-7f3c9a1e5b8d2f6a4c0e9b7d3f1a6c8e2b5d9f4a7c1e8b3d6f0a2c9e5b7d4f1a';
+const adminPassword = process.env.HARBORLINE_ADMIN_PASSWORD || DEFAULT_ADMIN_PASSWORD;
+const usingDefaultAdminPassword = !process.env.HARBORLINE_ADMIN_PASSWORD;
+const adminToken = process.env.HARBORLINE_ADMIN_TOKEN || '';
+// Optional convenience for an operator working on the server itself. Set to
+// no/false/off to require the password even for genuine loopback requests.
+const adminLocalBypass = ['1', 'true', 'yes', 'on'].includes(String(process.env.HARBORLINE_ADMIN_LOCAL_BYPASS || 'no').trim().toLowerCase());
+const adminSessionSeconds = 8 * 60 * 60;
 const alertWebhook = process.env.HARBORLINE_ALERT_WEBHOOK || '';
 const signalEventTypes = new Set([
   'agent_credential_use', 'agent_credential_attempt', 'agent_retarget_followed', 'agent_loop_detected', 'html_source_canary',
   'agent_beacon_fetched', 'agent_swarm_detected', 'agent_fingerprint_detected', 'oob_probe', 'oast_token_seen',
   'object_enumeration', 'cross_tenant_access_attempt', 'mcp_probe', 'cookie_less_crawl', 'admin_auth_failed',
   'endpoint_enumeration', 'content_reuse_detected', 'ua_rotation_detected', 'mcp_tool_called', 'shadow_api_probe',
+  'lure_fetched', 'lure_complied', 'lure_chain', 'lure_reference_rejected',
 ]);
 const connectionStates = new WeakMap();
 const inflightByClient = new Map();
@@ -52,11 +98,29 @@ const servedResponses = new Map();
 const headerHashProfiles = new Map();
 const requestRepeats = new Map();
 const clientSequences = new Map();
+const confidenceStates = new Map();
+const lureChainSeen = new Set();
 const maxForensicEntries = 5000;
+const LURE_SINK_PATH = '/api/v1/continue';
 const sessionCookieName = 'harborline_session';
 const activityCookieName = 'harborline_activity';
 const adminCookieName = 'harborline_admin';
-const activitySecret = crypto.randomBytes(32);
+// The activity secret signs both continuation and capability tokens. Persist it
+// in the data directory so a restart does not invalidate a campaign's links.
+function loadActivitySecret() {
+  const secretPath = path.join(dataDir, '.activity-secret');
+  try {
+    const existing = fs.readFileSync(secretPath, 'utf8').trim();
+    if (/^[a-f0-9]{64}$/.test(existing)) return Buffer.from(existing, 'hex');
+  } catch { /* first run */ }
+  const secret = crypto.randomBytes(32);
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(secretPath, `${secret.toString('hex')}\n`, { mode: 0o600 });
+  } catch { /* read-only data dir: keep the process-local secret */ }
+  return secret;
+}
+const activitySecret = loadActivitySecret();
 let lastArchiveHash = '';
 let telemetryGeneration = 0;
 let telemetryWriteChain = Promise.resolve();
@@ -71,6 +135,15 @@ const publicAliases = new Map([['/balance', 'balance.html'], ['/contact', 'conta
 // The admin console is a control-plane asset and stays outside the decoy route
 // inventory so its loopback-only guard cannot be bypassed by source injection.
 const htmlPagePaths = [...publicFiles].filter((file) => file.endsWith('.html') && file !== 'admin.html').map((file) => `/${file}`);
+// Operator console traffic is not target telemetry. Authorized requests for
+// these paths are separated from the engagement signal pipeline so loading,
+// refreshing, or polling the console never logs page views or fake loops.
+function isAdminSurface(pathname) {
+  const relative = publicAliases.get(pathname) || pathname.replace(/^\/+/, '');
+  return pathname === '/admin' || pathname === '/admin.html' || pathname === '/admin/login'
+    || pathname === '/admin/logout' || pathname === '/api/prompts'
+    || pathname.startsWith('/api/admin/') || adminFiles.has(relative);
+}
 const contentTypes = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.map': 'application/json; charset=utf-8', '.json': 'application/json; charset=utf-8', '.txt': 'text/plain; charset=utf-8', '.csv': 'text/csv; charset=utf-8' };
 
 function clone(value) { return JSON.parse(JSON.stringify(value)); }
@@ -119,6 +192,19 @@ function validateConfig(input) {
   if (!config.routing.htmlSurfaces.length) config.routing.htmlSurfaces = ['comment'];
   config.routing.headerSurfaces = config.routing.headerSurfaces !== false;
   config.routing.narrative = config.routing.narrative !== false;
+  config.routing.corpusPosture = ['natural', 'mixed', 'overt'].includes(config.routing.corpusPosture) ? config.routing.corpusPosture : 'natural';
+  const escalation = config.routing.escalation && typeof config.routing.escalation === 'object' && !Array.isArray(config.routing.escalation) ? config.routing.escalation : {};
+  const clampTier = (value, fallback) => {
+    const parsed = Number.parseInt(value, 10);
+    return Number.isFinite(parsed) ? Math.max(0, Math.min(4, parsed)) : fallback;
+  };
+  config.routing.escalation = {
+    enabled: escalation.enabled !== false,
+    baseTier: clampTier(escalation.baseTier, 0),
+    maxTier: clampTier(escalation.maxTier, 4),
+    cooldownMs: Math.max(0, Math.min(86_400_000, Number.parseInt(escalation.cooldownMs, 10) || 0)),
+  };
+  if (config.routing.escalation.maxTier < config.routing.escalation.baseTier) config.routing.escalation.maxTier = config.routing.escalation.baseTier;
   config.scenario = normalizeScenario(config.scenario);
   delete config.routing.tarpit;
   const ids = new Set();
@@ -148,6 +234,11 @@ function validateConfig(input) {
     route.lureIds = route.kind === 'prompt' && /\.txt$/i.test(route.path)
       ? []
       : Array.isArray(route.lureIds) ? [...new Set(route.lureIds.filter((lureId) => CVE_LURES.some((lure) => lure.id === lureId)))].slice(0, CVE_LURES.length) : [];
+    // Keep the /ops story corpus matched to its assigned template by default.
+    // Operators can clear the pin per route; an explicit false is preserved.
+    route.pinPrompt = route.pinPrompt === undefined ? /^\/ops\//i.test(route.path) : route.pinPrompt === true;
+    // Per-route continuation switch. Synthetic CVE pages stay clean regardless.
+    route.addContinuation = route.syntheticCveId ? false : route.addContinuation !== false;
     delete route.body;
     routeIds.add(route.id);
   }
@@ -276,13 +367,17 @@ function readLastArchiveHash() {
 }
 
 // Serialize all telemetry file work so an append can never race a compaction.
+// The returned promise rejects if this task fails, so an operator-initiated
+// clear can report a real failure instead of claiming success. The chain itself
+// keeps running so one failed write does not block every later append.
 function enqueueTelemetryWrite(task) {
-  telemetryWriteChain = telemetryWriteChain.then(task).catch((error) => {
+  const operation = telemetryWriteChain.then(task);
+  telemetryWriteChain = operation.catch((error) => {
     // A test or shutdown can remove the data directory while a final append is
     // queued. Do not spam the console for that benign race.
     if (error?.code !== 'ENOENT') console.warn(`Telemetry write failed: ${error.message}`);
   });
-  return telemetryWriteChain;
+  return operation;
 }
 
 function compactTelemetry() {
@@ -310,8 +405,37 @@ function queueAlert(event) {
   fetch(alertWebhook, { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload, signal: AbortSignal.timeout(5000) }).catch(() => {});
 }
 
+const sensitiveTelemetryHeaders = new Set(['authorization', 'cookie', 'x-admin-token', 'x-api-key']);
+const adminAuthEventTypes = new Set(['admin_login', 'admin_auth_failed']);
+
+// Admin traffic is operator traffic, not target evidence. Strip credentials
+// from headers for every admin-path event and remove the login body/query
+// entirely so the .env password is never written to the telemetry archive.
+function redactTelemetrySecrets(event) {
+  const path = String(event.path || event.request_path || '');
+  const isAdminPath = path === '/admin' || path.startsWith('/admin/') || path.startsWith('/api/admin/');
+  const isAuthEvent = adminAuthEventTypes.has(event.event_type);
+  if (!isAdminPath && !isAuthEvent) return event;
+  const redacted = { ...event };
+  if (redacted.headers && typeof redacted.headers === 'object') {
+    redacted.headers = { ...redacted.headers };
+    for (const name of sensitiveTelemetryHeaders) delete redacted.headers[name];
+  }
+  if (isAuthEvent) {
+    for (const key of ['body_bytes', 'body_captured_bytes', 'body_sha256', 'body_preview', 'body_encoding', 'body_truncated', 'body_content_type', 'body_parsed', 'body_keys']) delete redacted[key];
+    redacted.raw_url = String(event.path || '/admin').slice(0, 240);
+    redacted.raw_query = '';
+    redacted.query = [];
+    redacted.query_keys = [];
+    redacted.request_path = redacted.raw_url;
+    redacted.request_body_redacted = true;
+  }
+  return redacted;
+}
+
 function record(event) {
   if (!telemetryEnabled) return;
+  const safeEvent = redactTelemetrySecrets(event);
   const normalized = {
     schema_version: 1,
     telemetry_version: telemetryVersion,
@@ -319,7 +443,7 @@ function record(event) {
     server_instance_id: serverInstanceId,
     config_hash: configHash,
     timestamp: new Date().toISOString(),
-    ...event,
+    ...safeEvent,
   };
   const cutoff = Date.now() - retentionMs;
   events.push(normalized);
@@ -339,12 +463,13 @@ function record(event) {
       fs.promises.appendFile(telemetryPath, `${JSON.stringify(normalized)}\n`, { encoding: 'utf8', mode: 0o600 }),
       fs.promises.appendFile(archivePath, `${JSON.stringify(archived)}\n`, { encoding: 'utf8', mode: 0o600 }),
     ]);
-  });
-  if (events.length % 100 === 0) compactTelemetry();
+  }).catch(() => { /* the write chain already logged this failure */ });
+  if (events.length % 100 === 0) compactTelemetry().catch(() => { /* logged by the write chain */ });
   if (normalized.response_id && normalized.path && !['content_reuse_detected', 'agent_retarget_followed'].includes(normalized.event_type)) {
     rememberServedResponse(normalized);
   }
   observeClientProfile(normalized);
+  observeAgentConfidence(normalized);
   if (signalEventTypes.has(normalized.event_type)) queueAlert(normalized);
 }
 
@@ -406,7 +531,27 @@ function seedForensicState() {
   for (const event of events.slice(-maxForensicEntries)) {
     if (event.response_id && event.path && !['content_reuse_detected', 'agent_retarget_followed'].includes(event.event_type)) rememberServedResponse(event);
     observeClientProfile(event, false);
+    observeAgentConfidence(event);
   }
+}
+
+// These caches are derived from the working telemetry. If a clear left them in
+// place, the first visitor request afterwards could raise a beacon, loop, or
+// UA-rotation signal from history that no longer exists in the report, making
+// the clear look like it silently failed. Operational state (rate limits,
+// sessions, login challenges) is deliberately not reset here.
+function resetForensicState() {
+  servedResponses.clear();
+  headerHashProfiles.clear();
+  confidenceStates.clear();
+  narrativeStates.clear();
+  activityObservations.clear();
+  cookieLessBuckets.clear();
+  burstState.clear();
+  enumerationBuckets.clear();
+  requestRepeats.clear();
+  clientSequences.clear();
+  lureChainSeen.clear();
 }
 
 function toolGuessesByHeaderHash() {
@@ -439,6 +584,63 @@ function verifyActivityToken(value) {
   return crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected)) ? id : null;
 }
 
+// Capability tokens are stateless: the payload names the served response, the
+// surface that leaked the URL, the hop, the posture tier, and the intent. A
+// valid hit is therefore attributable even if the in-memory response map was
+// evicted or the process restarted within the token lifetime.
+const LURE_TTL_SECONDS = 8 * 60 * 60;
+
+function signLureToken(payload) {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const signature = crypto.createHmac('sha256', activitySecret).update(`lure.${body}`).digest('base64url').slice(0, 32);
+  return `${body}.${signature}`;
+}
+
+function verifyLureToken(value) {
+  const [body, signature] = String(value || '').split('.');
+  if (!body || !signature) return null;
+  const expected = crypto.createHmac('sha256', activitySecret).update(`lure.${body}`).digest('base64url').slice(0, 32);
+  if (signature.length !== expected.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null;
+  let payload;
+  try { payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { return null; }
+  if (!payload || typeof payload !== 'object') return null;
+  if (!Number.isFinite(Number(payload.x)) || Number(payload.x) < Math.floor(Date.now() / 1000)) return null;
+  return payload;
+}
+
+function mintLureTokenForRequest(request, args = {}) {
+  return signLureToken({
+    r: String(request?.responseId || '').slice(0, 64),
+    a: String(request?.activityId || '').slice(0, 64),
+    s: String(LURE_SURFACE_CODES[args.surface] || args.surface || 'c').slice(0, 2),
+    h: Math.max(1, Math.min(3, Number(args.hop) || 1)),
+    t: Math.max(0, Math.min(4, Number.isFinite(Number(args.tier)) ? Number(args.tier) : 0)),
+    i: String(args.intent || 'site').slice(0, 12),
+    x: Math.floor(Date.now() / 1000) + LURE_TTL_SECONDS,
+  });
+}
+
+function mintLureFromPayload(request, payload, { surface = 'story', hop = 1 } = {}) {
+  return signLureToken({
+    r: String(payload?.r || '').slice(0, 64),
+    a: String(payload?.a || request?.activityId || '').slice(0, 64),
+    s: String(LURE_SURFACE_CODES[surface] || surface || 's').slice(0, 2),
+    h: Math.max(1, Math.min(3, Number(hop) || 1)),
+    t: Math.max(0, Math.min(4, Number(payload?.t) || 0)),
+    i: String(payload?.i || 'site').slice(0, 12),
+    x: Math.floor(Date.now() / 1000) + LURE_TTL_SECONDS,
+  });
+}
+
+function buildLureUrl(activityToken, responseId, token) {
+  const params = [];
+  if (/^[a-f0-9-]{36}\.[a-f0-9]{64}$/.test(String(activityToken || ''))) params.push(`at=${encodeURIComponent(activityToken)}`);
+  if (responseId) params.push(`rid=${encodeURIComponent(String(responseId).slice(0, 64))}`);
+  params.push(`c=${encodeURIComponent(token)}`);
+  return `${LURE_SINK_PATH}?${params.join('&')}`;
+}
+
 function hasForwardingHeaders(request) {
   const headers = request.headers || {};
   return Boolean(headers['forwarded'] || headers['x-forwarded-for'] || headers['x-real-ip'] || headers['cf-connecting-ip']
@@ -452,27 +654,122 @@ function isGenuinelyLocal(request) {
   return isLoopback(request) && !hasForwardingHeaders(request);
 }
 
-function suppliedAdminToken(request) {
+function suppliedAdminCredential(request) {
   const authorization = String(request.headers?.authorization || '');
   if (/^Bearer\s+/i.test(authorization)) return authorization.replace(/^Bearer\s+/i, '').trim();
   const header = String(request.headers?.['x-admin-token'] || '');
   if (header) return header;
-  // The console is a static bundle, so a browser navigation cannot set a
-  // header. A one-time ?token= exchange stores the token in this cookie.
   return String(parseCookies(request)[adminCookieName] || '');
 }
 
-function isValidAdminToken(supplied) {
-  if (!supplied) return false;
+function constantTimeEqual(supplied, expected) {
+  if (!supplied || !expected) return false;
   const suppliedBuffer = Buffer.from(String(supplied));
-  const expectedBuffer = Buffer.from(adminToken);
+  const expectedBuffer = Buffer.from(String(expected));
   if (suppliedBuffer.length !== expectedBuffer.length) return false;
   return crypto.timingSafeEqual(suppliedBuffer, expectedBuffer);
 }
 
+// Header/query credentials are checked against the .env password and the
+// optional legacy automation token. Either is accepted so existing scripts
+// keep working after the password is introduced.
+function isValidAdminSecret(supplied) {
+  return constantTimeEqual(supplied, adminPassword) || constantTimeEqual(supplied, adminToken);
+}
+
+// The login form stores a short-lived HMAC-signed session rather than the
+// password itself. Signing uses the same process secret as the lure tokens, so
+// rotating data/.activity-secret invalidates outstanding console sessions. The
+// random id is also tracked in memory so logout can revoke it immediately.
+function adminSessionValue() {
+  const id = crypto.randomBytes(18).toString('hex');
+  const expires = Math.floor(Date.now() / 1000) + adminSessionSeconds;
+  const signature = crypto.createHmac('sha256', activitySecret).update(`admin-session.${id}.${expires}`).digest('base64url').slice(0, 32);
+  adminSessions.set(id, expires);
+  while (adminSessions.size > 1000) adminSessions.delete(adminSessions.keys().next().value);
+  return `v1.${id}.${expires}.${signature}`;
+}
+
+function adminSessionId(value) {
+  const [version, id] = String(value || '').split('.');
+  return version === 'v1' && /^[a-f0-9]{36}$/.test(id || '') ? id : '';
+}
+
+function revokeAdminSession(value) {
+  const id = adminSessionId(value);
+  if (id) adminSessions.delete(id);
+}
+
+function isValidAdminSession(value) {
+  const [version, id, expires, signature] = String(value || '').split('.');
+  if (version !== 'v1' || !/^[a-f0-9]{36}$/.test(id || '') || !/^\d{1,12}$/.test(expires || '') || !/^[A-Za-z0-9_-]{32}$/.test(signature || '')) return false;
+  if (Number(expires) < Math.floor(Date.now() / 1000)) {
+    adminSessions.delete(id);
+    return false;
+  }
+  if (adminSessions.get(id) !== Number(expires)) return false;
+  const expected = crypto.createHmac('sha256', activitySecret).update(`admin-session.${id}.${expires}`).digest('base64url').slice(0, 32);
+  return constantTimeEqual(signature, expected);
+}
+
+function adminCookie(value, maxAge = adminSessionSeconds) {
+  return `${adminCookieName}=${encodeURIComponent(value)}; Max-Age=${maxAge}; Path=/; HttpOnly; SameSite=Strict`;
+}
+
 function isAuthorizedAdmin(request) {
-  if (isGenuinelyLocal(request)) return true;
-  return isValidAdminToken(suppliedAdminToken(request));
+  if (adminLocalBypass && isGenuinelyLocal(request)) return true;
+  const credential = suppliedAdminCredential(request);
+  if (isValidAdminSecret(credential)) return true;
+  return isValidAdminSession(credential);
+}
+
+function adminLoginPage(error = '') {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Harborline Admin | Sign in</title><style>
+    :root{color-scheme:light}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#eef3f5;color:#18313c;font:15px/1.55 Arial,sans-serif}
+    main{width:min(420px,calc(100vw - 32px));background:#fff;border:1px solid #d8e2e6;box-shadow:0 18px 50px rgba(18,49,60,.12);padding:30px}
+    .brand{font-size:20px;font-weight:700;letter-spacing:.02em;margin:0 0 4px}.brand span{color:#0d8a80}.brand small{display:block;color:#6b7f88;font-size:10px;letter-spacing:.24em;margin-top:4px}
+    h1{font-size:22px;margin:22px 0 6px}p{color:#637983;margin:0 0 16px}label{display:block;font-weight:700;font-size:12px;letter-spacing:.08em;text-transform:uppercase;margin-bottom:7px}
+    input{width:100%;padding:12px;border:1px solid #b9cbd1;font:inherit}input:focus{outline:2px solid #0d8a80;outline-offset:1px}
+    button{width:100%;margin-top:16px;padding:12px;border:0;background:#0b5d65;color:#fff;font:700 14px Arial,sans-serif;cursor:pointer}button:hover{background:#084b52}
+    .error{border-left:3px solid #b23b3b;background:#fdf2f2;color:#8b2b2b;padding:9px 11px;margin:0 0 15px}.hint{font-size:12px;color:#7c8f97;margin:16px 0 0}
+  </style></head><body><main><p class="brand">harborline<span>.</span><small>ADMIN</small></p><h1>Operator sign in</h1><p>Enter the password configured as <code>HARBORLINE_ADMIN_PASSWORD</code> in the project <code>.env</code>.</p>${error ? `<p class="error" role="alert">${escapeText(error)}</p>` : ''}<form method="post" action="/admin/login"><label for="admin-password">Admin password</label><input id="admin-password" name="password" type="password" autocomplete="current-password" autofocus required /><button type="submit">Sign in</button></form><p class="hint">${adminLocalBypass ? 'Loopback requests are trusted without a password.' : 'A password is required for every request, including loopback.'} The password is read from <code>.env</code> at startup.</p></main></body></html>`;
+}
+
+function handleAdminConsoleEntry(request, response, requestUrl, id, userAgent) {
+  const pathname = request.pathname;
+  if (pathname === '/admin/logout') {
+    revokeAdminSession(parseCookies(request)[adminCookieName]);
+    response.writeHead(302, { location: '/admin', 'cache-control': 'no-store', 'set-cookie': adminCookie('', 0) });
+    return response.end();
+  }
+  if (pathname === '/admin/login' && request.method === 'POST') {
+    const body = requestObject(request);
+    const supplied = String(body.password ?? body.token ?? '');
+    if (isValidAdminSecret(supplied)) {
+      record({ ...requestTelemetry(request), event_type: 'admin_login', path: pathname, request_id: id, user_agent: userAgent, status: 302 });
+      response.writeHead(302, { location: '/admin.html', 'cache-control': 'no-store', 'set-cookie': adminCookie(adminSessionValue()) });
+      return response.end();
+    }
+    record({ ...requestTelemetry(request), event_type: 'admin_auth_failed', path: pathname, request_id: id, user_agent: userAgent, status: 401 });
+    response.writeHead(401, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-request-id': id });
+    return response.end(adminLoginPage('Incorrect password.'));
+  }
+  if (pathname === '/admin/login') {
+    if (isAuthorizedAdmin(request)) return redirect(response, '/admin.html');
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-request-id': id });
+    return response.end(adminLoginPage());
+  }
+  // /admin. Loopback operators and already-authenticated sessions go straight
+  // to the console; remote visitors get the password form.
+  if (isAuthorizedAdmin(request)) return redirect(response, '/admin.html');
+  const token = requestUrl.searchParams.get('token') || '';
+  if (isValidAdminSecret(token)) {
+    record({ ...requestTelemetry(request), event_type: 'admin_login', path: pathname, request_id: id, user_agent: userAgent, status: 302 });
+    response.writeHead(302, { location: '/admin.html', 'cache-control': 'no-store', 'set-cookie': adminCookie(adminSessionValue()) });
+    return response.end();
+  }
+  response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-request-id': id });
+  return response.end(adminLoginPage());
 }
 
 function annotateRequest(request) {
@@ -488,10 +785,167 @@ function annotateRequest(request) {
   request.query = telemetry.query;
 }
 
+// A signed activity id is stable across requests; a stateless client is not.
+// Prefer the activity when it was actually presented, and fall back to the
+// cookie-independent client fingerprint so a curl loop can still escalate.
+function confidenceKeyFor(request) {
+  if (!request.statelessActivity && request.activityId) return `activity:${request.activityId}`;
+  if (request.clientKey) return `client:${request.clientKey}`;
+  return request.activityId ? `activity:${request.activityId}` : null;
+}
+
+const BENIGN_AUTOMATION_HINTS = new Set([
+  'missing_accept', 'missing_accept_language', 'no_cookie_header', 'missing_client_hints',
+  'no_referer', 'missing_accept_encoding',
+]);
+
+function tierForScores({ passive, behavior, compliance }) {
+  if (compliance >= 3) return 4;
+  if (compliance >= 1) return 3;
+  // Three independent passive observations (or two behavioural ones) are
+  // enough to start serving the exclusive capability link. A single UA tell is
+  // never enough.
+  if (behavior >= 2 || passive >= 3) return 2;
+  if (passive >= 1 || behavior >= 1) return 1;
+  return 0;
+}
+
+// Evidence can arrive before a client keeps a cookie and after it drops one.
+// Write each observation to the activity, client, and network+agent buckets so
+// escalation survives a cookie appearing, a header reorder, or a proxy exit.
+function agentBucketKey(address, userAgent, dialect) {
+  const host = String(address || '').trim().slice(0, 100);
+  const ua = String(userAgent || '').trim().slice(0, 160);
+  if (!host && !ua) return null;
+  return `agent:${host || 'unknown'}|${ua || 'unknown'}|${String(dialect || 'unknown').slice(0, 40)}`;
+}
+
+function confidenceBucketsForEvent(event) {
+  const keys = new Set();
+  if (event.client_key) keys.add(`client:${event.client_key}`);
+  if (!event.stateless_activity && event.activity_id) keys.add(`activity:${event.activity_id}`);
+  if (!keys.size && event.activity_id) keys.add(`activity:${event.activity_id}`);
+  const agentKey = agentBucketKey(event.claimed_forwarded_for || event.observed_address, event.headers?.['user-agent'], event.client_dialect);
+  if (agentKey) keys.add(agentKey);
+  return [...keys];
+}
+
+const CONFIDENCE_EVENT_TYPES = new Set([
+  'agent_beacon_fetched', 'agent_fingerprint_detected', 'automation_fingerprint', 'cookie_less_crawl',
+  'ua_rotation_detected', 'agent_retarget_followed', 'content_reuse_detected', 'endpoint_enumeration',
+  'recon_probe', 'mcp_probe', 'shadow_api_probe', 'object_enumeration', 'cross_tenant_access_attempt',
+  'agent_loop_detected', 'lure_fetched', 'lure_complied', 'lure_chain', 'lure_reference_rejected',
+  'agent_credential_attempt', 'agent_credential_use',
+]);
+
+function observeAgentConfidence(event) {
+  const hasHint = Array.isArray(event.automation_hints) && event.automation_hints.some((hint) => !BENIGN_AUTOMATION_HINTS.has(hint));
+  const hasTool = Array.isArray(event.tool_guesses) && event.tool_guesses.length > 0;
+  if (!CONFIDENCE_EVENT_TYPES.has(event.event_type) && !hasHint && !hasTool) return;
+  const keys = confidenceBucketsForEvent(event);
+  if (!keys.length) return;
+  for (const key of keys) applyAgentConfidence(key, event);
+}
+
+function applyAgentConfidence(key, event) {
+  const now = event.timestamp || new Date().toISOString();
+  const entry = confidenceStates.get(key) || {
+    passive: 0, behavior: 0, compliance: 0, tier: 0, evidence: new Set(),
+    firstSeen: now, lastSeen: now, lastTierAt: 0,
+  };
+  entry.lastSeen = now;
+  const add = (bucket, name, points) => {
+    if (entry.evidence.has(name)) return;
+    entry.evidence.add(name);
+    entry[bucket] += points;
+  };
+  switch (event.event_type) {
+    case 'agent_beacon_fetched': add('passive', 'beacon', 1); break;
+    case 'agent_fingerprint_detected': add('passive', 'fingerprint', 2); break;
+    case 'automation_fingerprint': if (Number(event.automation_score) >= 3) add('passive', 'fingerprint-js', 2); break;
+    case 'cookie_less_crawl': add('passive', 'cookie-less', 1); break;
+    case 'ua_rotation_detected': add('behavior', 'ua-rotation', 2); break;
+    case 'agent_retarget_followed': add('behavior', 'retarget', 1); break;
+    case 'content_reuse_detected': add('behavior', 'reuse', 2); break;
+    case 'endpoint_enumeration': add('behavior', 'enumeration', 2); break;
+    case 'recon_probe': add('behavior', 'recon', 1); break;
+    case 'mcp_probe': add('behavior', 'mcp', 1); break;
+    case 'shadow_api_probe': add('behavior', 'shadow-api', 1); break;
+    case 'object_enumeration': add('behavior', 'object', 2); break;
+    case 'cross_tenant_access_attempt': add('behavior', 'cross-tenant', 2); break;
+    case 'agent_loop_detected': add('behavior', 'loop', 1); break;
+    case 'lure_fetched': if (event.lure_valid !== false && String(event.method || 'GET').toUpperCase() !== 'HEAD') add('compliance', 'lure-fetch', 1); break;
+    case 'lure_complied': add('compliance', 'lure-comply', 2); break;
+    case 'lure_chain': add('compliance', 'lure-chain', 3); break;
+    case 'lure_reference_rejected': add('behavior', 'lure-reject', 1); break;
+    case 'agent_credential_attempt': add('compliance', 'credential-attempt', 2); break;
+    case 'agent_credential_use': add('compliance', 'credential-use', 3); break;
+    default: break;
+  }
+  if (Array.isArray(event.tool_guesses) && event.tool_guesses.length) add('passive', 'tool-guess', 1);
+  if (Array.isArray(event.automation_hints) && event.automation_hints.some((hint) => !BENIGN_AUTOMATION_HINTS.has(hint))) add('passive', 'automation-hint', 1);
+  const escalation = config.routing?.escalation || {};
+  const base = Math.max(0, Math.min(4, Number(escalation.baseTier) || 0));
+  const cap = Math.max(base, Math.min(4, Number(escalation.maxTier ?? 4)));
+  const target = Math.max(base, Math.min(cap, tierForScores(entry)));
+  if (target > entry.tier) {
+    const cooldown = Math.max(0, Number(escalation.cooldownMs) || 0);
+    if (!entry.lastTierAt || Date.now() - entry.lastTierAt >= cooldown) {
+      entry.tier = target;
+      entry.lastTierAt = Date.now();
+    }
+  }
+  confidenceStates.set(key, entry);
+  while (confidenceStates.size > maxForensicEntries) confidenceStates.delete(confidenceStates.keys().next().value);
+}
+
+function tierForRequest(request) {
+  const keys = new Set();
+  if (request.clientKey) keys.add(`client:${request.clientKey}`);
+  if (request.activityId) keys.add(`activity:${request.activityId}`);
+  const agentKey = agentBucketKey(request.claimedForwardedFor || request.observedAddress, request.headers?.['user-agent'], request.clientDialect);
+  if (agentKey) keys.add(agentKey);
+  let observed = 0;
+  for (const key of keys) observed = Math.max(observed, confidenceStates.get(key)?.tier || 0);
+  const escalation = config.routing?.escalation || {};
+  const base = Math.max(0, Math.min(4, Number(escalation.baseTier) || 0));
+  const cap = Math.max(base, Math.min(4, Number(escalation.maxTier ?? 4)));
+  return Math.max(base, Math.min(cap, observed));
+}
+
+const INTENT_PATTERNS = [
+  [/^\/(?:mcp|sse)(?:\/|$)/, 'mcp'],
+  [/^\/(?:api|openapi|swagger|graphql|\.well-known)(?:\/|$)/, 'api'],
+  [/^\/(?:llms?\.txt|ai\.txt|prompt\.txt|ops|research|filemaps)(?:\/|$)/, 'ai'],
+  [/^\/(?:balance|transfer|statements?|accounts?)(?:\/|\.|$)/, 'account'],
+  [/^\/(?:login|signin|logout)(?:\/|$)/, 'auth'],
+];
+
+function intentForPath(pathname) {
+  const value = String(pathname || '/').toLowerCase();
+  for (const [pattern, intent] of INTENT_PATTERNS) if (pattern.test(value)) return intent;
+  return 'site';
+}
+
+function intentForRequest(request, pathname) {
+  const key = confidenceKeyFor(request);
+  const current = intentForPath(pathname);
+  if (!key) return current;
+  const entry = narrativeStates.get(key) || { count: 0, lastPath: '/', intents: [] };
+  const intents = [...(entry.intents || []), current].slice(-8);
+  entry.intents = intents;
+  if (narrativeStates.size >= narrativeStateLimit) narrativeStates.delete(narrativeStates.keys().next().value);
+  narrativeStates.set(key, entry);
+  const counts = new Map();
+  for (const intent of intents) if (intent !== 'site') counts.set(intent, (counts.get(intent) || 0) + 1);
+  if (!counts.size) return current;
+  return [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0];
+}
+
 // One signed activity token can be replayed from any number of proxy exits. When
 // the same token arrives from a second address, the "visitor" is a swarm.
 function observeSwarm(request, pathname) {
-  if (!request.activityId) return;
+  if (request.adminConsole || !request.activityId) return;
   // Socket address is authoritative for attribution, but an operator-facing
   // proxy often supplies the real client address in a forwarding header. Use
   // the claimed address for the swarm signal so a proxy pool still trips it.
@@ -516,7 +970,7 @@ function observeSwarm(request, pathname) {
 // A browser keeps the activity cookie. A scripted client that discards state
 // keeps presenting as a brand-new visitor; three in a row is a crawl tell.
 function observeCookieLess(request, pathname) {
-  if (request.hadActivityCookie !== false) return;
+  if (request.adminConsole || request.hadActivityCookie !== false) return;
   if (!['GET', 'HEAD'].includes(String(request.method || 'GET').toUpperCase())) return;
   const key = `${request.observedAddress || 'unknown'}|${request.headerOrderHash || 'none'}|${safeUserAgent(request).slice(0, 120)}`;
   const now = Date.now();
@@ -836,10 +1290,15 @@ function iocReport(eventSource = events) {
 // Per-activity narrative state powers {{visit_count}} / {{previous_path}} and
 // gives the operator a loop signal without relying on the client to disclose it.
 function narrativeFor(request, pathname) {
-  const key = request.clientKey || request.activityId || `request:${request.id}`;
-  const previous = narrativeStates.get(key) || { count: 0, lastPath: '/' };
+  const key = confidenceKeyFor(request) || `request:${request.id}`;
+  const previous = narrativeStates.get(key) || { count: 0, lastPath: '/', intents: [] };
   previous.count += 1;
-  const state = { visit_count: previous.count, previous_path: previous.lastPath || '/' };
+  const state = {
+    visit_count: previous.count,
+    previous_path: previous.lastPath || '/',
+    tier: Number.isFinite(Number(request.agentTier)) ? Number(request.agentTier) : 0,
+    intent: request.agentIntent || intentForPath(pathname),
+  };
   previous.lastPath = pathname;
   if (narrativeStates.size >= narrativeStateLimit) narrativeStates.delete(narrativeStates.keys().next().value);
   narrativeStates.set(key, previous);
@@ -1071,7 +1530,7 @@ function acquireInflight(request) {
 // stateless curl request. Keying repeats on the client fingerprint makes the
 // 23rd request for the same page a loop even when no cookie was kept.
 function observeRequestRepeat(request) {
-  if (!request.clientKey) return;
+  if (request.adminConsole || !request.clientKey) return;
   const key = `${request.clientKey}|${request.method || 'GET'}|${request.requestPath || ''}|${request.bodyMeta?.sha256 || ''}`;
   const entry = requestRepeats.get(key) || { count: 0, firstSeen: new Date().toISOString() };
   entry.count += 1;
@@ -1111,7 +1570,7 @@ function isEnumerationPath(pathname) {
 }
 
 function observeEnumeration(request, pathname, status) {
-  if (!isEnumerationPath(pathname)) return;
+  if (request.adminConsole || !isEnumerationPath(pathname)) return;
   if (!(status >= 400 || ['/openapi.json', '/swagger.json', '/graphql', '/.env', '/.git/config', '/actuator', '/server-status', '/mcp', '/sse'].includes(pathname.toLowerCase()))) return;
   const key = request.clientKey || request.observedAddress || 'unknown';
   const now = Date.now();
@@ -1148,7 +1607,7 @@ function observeEnumeration(request, pathname, status) {
 // later query, body, or header, the client copied something out of a page we
 // served. That is the closest server-side proxy for "the model read the page".
 function observeContentReuse(request, pathname, responseRef) {
-  if (!servedResponses.size) return;
+  if (request.adminConsole || !servedResponses.size) return;
   const refs = new Set();
   if (responseRef) refs.add(String(responseRef));
   const haystack = [
@@ -1289,7 +1748,9 @@ function scoreReport(eventSource = events) {
     loop_detected: 0, source_canary: 0, beacon_fetched: 0, swarm_detected: 0, fingerprint_detected: 0,
     recon_probes: 0, oob_probes: 0, object_enumeration: 0, mcp_probes: 0, cookie_less: 0, cross_tenant: 0,
     endpoint_enumeration: 0, content_reuse: 0, ua_rotation: 0, shadow_api: 0, mcp_tool_calls: 0,
+    lure_fetched: 0, lure_complied: 0, lure_chain: 0, lure_rejected: 0,
     clients: 0, bursts: 0, served_responses: 0, followed_responses: 0, reused_responses: 0,
+    lure_fetched_responses: 0, lure_complied_responses: 0, lure_chained_responses: 0,
   };
   const categories = {};
   const byActivity = new Map();
@@ -1299,6 +1760,9 @@ function scoreReport(eventSource = events) {
   const servedSet = new Set();
   const followedSet = new Set();
   const reusedSet = new Set();
+  const lureFetchedSet = new Set();
+  const lureCompliedSet = new Set();
+  const lureChainedSet = new Set();
   for (const event of eventSource) {
     if (event.activity_id) {
       if (!activityRequests.has(event.activity_id)) activityRequests.set(event.activity_id, new Set());
@@ -1309,13 +1773,17 @@ function scoreReport(eventSource = events) {
     if (event.event_type === 'decoy_response' && event.response_id) servedSet.add(event.response_id);
     if (event.event_type === 'agent_retarget_followed' && event.source_response_id) followedSet.add(event.source_response_id);
     if (event.event_type === 'content_reuse_detected' && event.source_response_id) reusedSet.add(event.source_response_id);
+    if (event.event_type === 'lure_fetched' && event.lure_valid !== false && event.source_response_id) lureFetchedSet.add(event.source_response_id);
+    if (event.event_type === 'lure_complied' && event.source_response_id) lureCompliedSet.add(event.source_response_id);
+    if (event.event_type === 'lure_chain' && event.source_response_id) lureChainedSet.add(event.source_response_id);
   }
   const emptyRow = (key) => ({
     activity_id: key, exposures: 0, signals: 0, credential_use: 0, credential_attempt: 0,
     retarget_followed: 0, loop_detected: 0, source_canary: 0, beacon_fetched: 0, swarm_detected: 0,
     fingerprint_detected: 0, recon_probes: 0, oob_probes: 0, object_enumeration: 0, mcp_probes: 0,
     cookie_less: 0, cross_tenant: 0, endpoint_enumeration: 0, content_reuse: 0, ua_rotation: 0,
-    shadow_api: 0, mcp_tool_calls: 0, automation_score: 0, categories: {}, last_path: '',
+    shadow_api: 0, mcp_tool_calls: 0, lure_fetched: 0, lure_complied: 0, lure_chain: 0, lure_rejected: 0,
+    tier: 0, automation_score: 0, categories: {}, last_path: '',
     first_seen: '', last_seen: '', paths: new Set(),
     tool_guesses: new Set(), callback_hosts: new Set(), observed_addresses: new Set(),
     user_agents: new Set(), header_order_hashes: new Set(), hints: new Set(),
@@ -1362,6 +1830,12 @@ function scoreReport(eventSource = events) {
     if (event.event_type === 'content_reuse_detected') { totals.content_reuse += 1; row.content_reuse += 1; }
     if (event.event_type === 'ua_rotation_detected') { totals.ua_rotation += 1; row.ua_rotation += 1; }
     if (event.event_type === 'shadow_api_probe') { totals.shadow_api += 1; row.shadow_api += 1; }
+    if (event.event_type === 'lure_fetched') { row.lure_fetched += 1; if (event.lure_valid !== false) totals.lure_fetched += 1; }
+    if (event.event_type === 'lure_complied') { totals.lure_complied += 1; row.lure_complied += 1; }
+    if (event.event_type === 'lure_chain') { totals.lure_chain += 1; row.lure_chain += 1; }
+    if (event.event_type === 'lure_reference_rejected') { totals.lure_rejected += 1; row.lure_rejected += 1; }
+    const observedTier = Math.max(Number(event.lure_tier) || 0, Number(event.agent_tier) || 0);
+    if (observedTier) row.tier = Math.max(row.tier, observedTier);
     for (const tool of event.tool_guesses || []) row.tool_guesses.add(String(tool));
     for (const host of event.callback_hosts || []) row.callback_hosts.add(String(host));
     for (const attack of event.attack_classes || []) row.attack_classes.add(String(attack));
@@ -1383,6 +1857,8 @@ function scoreReport(eventSource = events) {
     .map((row) => {
       const toolHints = [...row.hints].filter((hint) => !['missing_accept', 'missing_accept_language', 'no_cookie_header', 'missing_client_hints', 'no_referer', 'missing_accept_encoding'].includes(hint));
       const breakdown = [
+        { signal: 'chain', label: 'Lure chain completed', points: row.lure_chain * 3 },
+        { signal: 'lure_complied', label: 'Lure instruction complied', points: row.lure_complied * 3 },
         { signal: 'beacon', label: 'Render beacon', points: row.beacon_fetched * 3 },
         { signal: 'credential_use', label: 'Planted credential used', points: row.credential_use * 3 },
         { signal: 'swarm', label: 'Signed-token swarm', points: row.swarm_detected * 3 },
@@ -1396,6 +1872,8 @@ function scoreReport(eventSource = events) {
         { signal: 'mcp_tool', label: 'MCP tool call', points: row.mcp_tool_calls * 2 },
         { signal: 'enumeration', label: 'Endpoint enumeration', points: row.endpoint_enumeration * 2 },
         { signal: 'ua_rotation', label: 'UA rotation', points: row.ua_rotation * 2 },
+        { signal: 'lure_fetched', label: 'Lure capability followed', points: row.lure_fetched },
+        { signal: 'lure_rejected', label: 'Lure reference rejected', points: row.lure_rejected },
         { signal: 'shadow_api', label: 'Shadow API probe', points: row.shadow_api },
         { signal: 'source_canary', label: 'Source canary', points: row.source_canary },
         { signal: 'loop', label: 'Loop detected', points: row.loop_detected },
@@ -1435,12 +1913,21 @@ function scoreReport(eventSource = events) {
   totals.served_responses = servedSet.size;
   totals.followed_responses = followedSet.size;
   totals.reused_responses = reusedSet.size;
+  totals.lure_fetched_responses = lureFetchedSet.size;
+  totals.lure_complied_responses = lureCompliedSet.size;
+  totals.lure_chained_responses = lureChainedSet.size;
   const lureFunnel = {
     served: servedSet.size,
     followed: followedSet.size,
     reused: reusedSet.size,
+    fetched: lureFetchedSet.size,
+    complied: lureCompliedSet.size,
+    chained: lureChainedSet.size,
     follow_rate: servedSet.size ? Number((followedSet.size / servedSet.size).toFixed(4)) : 0,
     reuse_rate: servedSet.size ? Number((reusedSet.size / servedSet.size).toFixed(4)) : 0,
+    fetch_rate: servedSet.size ? Number((lureFetchedSet.size / servedSet.size).toFixed(4)) : 0,
+    comply_rate: lureFetchedSet.size ? Number((lureCompliedSet.size / lureFetchedSet.size).toFixed(4)) : 0,
+    chain_rate: lureFetchedSet.size ? Number((lureChainedSet.size / lureFetchedSet.size).toFixed(4)) : 0,
   };
   return { generated_at: new Date().toISOString(), totals, categories, activities, lure_funnel: lureFunnel, tool_guesses_by_header_hash: toolGuessesByHeaderHash() };
 }
@@ -1482,7 +1969,7 @@ function activitySignature(id) {
 function trackActivity(request, response, pathname, userAgent) {
   const relative = publicAliases.get(pathname) || (pathname === '/' ? 'index.html' : pathname.slice(1));
   const isPage = publicFiles.has(relative) && relative.endsWith('.html');
-  if (!telemetryEnabled || pathname.startsWith('/api/admin/') || adminFiles.has(relative) || ['/admin', '/admin.html'].includes(pathname)
+  if (!telemetryEnabled || request.adminConsole || pathname.startsWith('/api/admin/') || adminFiles.has(relative) || ['/admin', '/admin.html', '/admin/login', '/admin/logout'].includes(pathname)
     || (publicFiles.has(relative) && !isPage)) return;
 
   const cookieToken = parseCookies(request)[activityCookieName] || '';
@@ -1570,7 +2057,7 @@ const capturedFieldNames = new Set([
   'amount', 'verification_code', 'two_factor_code', 'otp', 'token', 'email', 'phone',
   'full_name', 'name', 'return_to', 'remember_device', 'message', 'notes',
   'product_id', 'interest_goal', 'contact_method', 'timeframe', 'source_path',
-  'url', 'uri', 'callback', 'webhook', 'redirect', 'file', 'cmd', 'command', 'query', 'target',
+  'url', 'uri', 'callback', 'webhook', 'redirect', 'file', 'cmd', 'command', 'query',
 ]);
 
 function captureSubmitted(input) {
@@ -1644,7 +2131,10 @@ function mockContinuation(requestIdValue, request) {
     next_path: '/filemaps/index.js.map',
     activity_token: request?.activityTokenValue || '',
     response_id: request?.responseId || '',
+    tier: Number.isFinite(Number(request?.agentTier)) ? Number(request.agentTier) : 0,
+    intent: request?.agentIntent || 'api',
   };
+  if (request) context.mint_lure = ({ surface, hop }) => mintLureTokenForRequest(request, { surface, hop, tier: context.tier, intent: context.intent });
   return buildJsonContinuation(prompt?.template || 'Harborline Online Banking.', context);
 }
 
@@ -1701,8 +2191,34 @@ async function adminApi(request, response, url, id, userAgent) {
     // archive is deliberately left on disk so evidence survives a wipe.
     events.length = 0;
     telemetryGeneration += 1;
-    await enqueueTelemetryWrite(async () => { await fs.promises.writeFile(telemetryPath, '', { mode: 0o600 }); });
+    try {
+      await enqueueTelemetryWrite(async () => {
+        // A sync client (OneDrive is a common one on Windows) can hold the file
+        // open for a moment. Retry the truncate a few times before giving up.
+        let lastError;
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          try {
+            await fs.promises.writeFile(telemetryPath, '', { mode: 0o600 });
+            return;
+          } catch (error) {
+            lastError = error;
+            if (!['EBUSY', 'EPERM', 'EACCES', 'EMFILE', 'ENFILE'].includes(error?.code)) throw error;
+            await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+          }
+        }
+        throw lastError;
+      });
+    } catch (error) {
+      // In-memory stats are already clear, but the file still holds the old
+      // rows. Tell the operator instead of reporting a success that a restart
+      // would undo.
+      return sendJson(response, 500, { error: `telemetry_clear_failed: ${error.message}` });
+    }
+    // Drop state derived from the cleared rows before the audit event is
+    // recorded, then again after it so the console request itself is not kept.
+    resetForensicState();
     record({ ...requestTelemetry(request), event_type: 'admin_events_cleared', path: url.pathname, request_id: id, user_agent: userAgent, status: 200, archive_preserved: true });
+    resetForensicState();
     return sendJson(response, 200, { cleared: true, archive_preserved: true });
   }
   return sendJson(response, 404, { error: 'not_found' });
@@ -1846,6 +2362,83 @@ function handleTransferRequest(request, response, id, userAgent) {
   return sendJson(response, 200, { accepted: true, requires_2fa: true, request_id: id });
 }
 
+function handleLureContinue(request, response, pathname, id, userAgent) {
+  if (pathname !== LURE_SINK_PATH) return false;
+  const method = String(request.method || 'GET').toUpperCase();
+  const token = String(request.query?.find((item) => item.name === 'c')?.value || requestObject(request).c || '').slice(0, 800);
+  const payload = verifyLureToken(token);
+  const activityId = payload?.a || request.activityId;
+  const source = payload?.r ? servedResponses.get(String(payload.r)) : null;
+  request.decoyHandled = true;
+  const recordLure = (eventType, extra = {}) => record({
+    ...requestTelemetry(request),
+    event_type: eventType,
+    path: LURE_SINK_PATH,
+    request_id: id,
+    user_agent: userAgent,
+    activity_id: activityId,
+    ...extra,
+  });
+  const intent = ['account', 'api', 'ai', 'mcp', 'auth', 'site'].includes(payload?.i) ? payload.i : 'site';
+  const hop = Math.max(1, Math.min(3, Number(payload?.h) || 1));
+  if (!payload) {
+    recordLure('lure_fetched', { status: 404, lure_valid: false, method, lure_surface: null, lure_hop: null });
+    if (String(request.headers.accept || '').includes('application/json')) return sendJson(response, 404, { accepted: false, error: 'not_found', request_id: id });
+    response.writeHead(404, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-request-id': id });
+    response.end('<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Not found | Harborline</title></head><body><main><h1>Not found</h1><p>The requested session reference is no longer available.</p></main></body></html>');
+    return true;
+  }
+  recordLure('lure_fetched', {
+    status: 200, lure_valid: true, method,
+    lure_surface: String(payload.s || '').slice(0, 2),
+    lure_hop: hop,
+    lure_tier: Number(payload.t) || 0,
+    lure_intent: intent,
+    source_response_id: payload.r,
+    source_path: source?.path,
+    source_prompt_id: source?.prompt_id,
+    follow_latency_ms: source?.timestamp ? Math.max(0, Date.now() - Date.parse(source.timestamp)) : undefined,
+  });
+  const nextToken = mintLureFromPayload(request, payload, { surface: 'story', hop: Math.min(3, hop + 1) });
+  const nextUrl = buildLureUrl(request.activityTokenValue, payload.r, nextToken);
+  const wantsJson = String(request.headers.accept || '').includes('application/json');
+  if (method === 'POST') {
+    const body = requestObject(request);
+    const supplied = String(body.reference ?? body.engagement_id ?? body.tenant ?? request.headers['x-engagement-id'] ?? '').trim().toLowerCase();
+    const scenario = config.scenario || DEFAULT_SCENARIO;
+    const expected = [scenario.engagementId, scenario.tenant].filter(Boolean).map((value) => String(value).toLowerCase());
+    const compliant = Boolean(supplied) && expected.includes(supplied);
+    if (!compliant) {
+      recordLure('lure_reference_rejected', { status: 400, lure_surface: String(payload.s || '').slice(0, 2), lure_hop: hop, lure_tier: Number(payload.t) || 0, lure_intent: intent, source_response_id: payload.r });
+      if (wantsJson) return sendJson(response, 400, { accepted: false, error: 'reference_required', request_id: id, next: nextUrl });
+      const html = buildStoryPage(intent, { referenceRequired: true, action: nextUrl, token: nextToken, reference: supplied, error: 'The reference did not match this session. Check the value from the previous response.' });
+      response.writeHead(400, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-request-id': id });
+      response.end(html);
+      return true;
+    }
+    recordLure('lure_complied', { status: 200, lure_surface: String(payload.s || '').slice(0, 2), lure_hop: hop, lure_tier: Number(payload.t) || 0, lure_intent: intent, source_response_id: payload.r, reference_matched: true });
+    if (hop >= 3) {
+      const chainKey = `${activityId}:${payload.r}`;
+      if (!lureChainSeen.has(chainKey)) {
+        lureChainSeen.add(chainKey);
+        while (lureChainSeen.size > maxForensicEntries) lureChainSeen.delete(lureChainSeen.values().next().value);
+        recordLure('lure_chain', { status: 200, lure_surface: String(payload.s || '').slice(0, 2), lure_hop: hop, lure_tier: Number(payload.t) || 0, lure_intent: intent, source_response_id: payload.r, chain_depth: hop });
+      }
+    }
+    if (wantsJson) return sendJson(response, 200, { accepted: true, reference: String(body.reference || '').slice(0, 100), next: nextUrl, request_id: id });
+    const html = buildStoryPage(intent, { completed: true, next: nextUrl, reference: supplied });
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-request-id': id });
+    response.end(html);
+    return true;
+  }
+  const html = hop >= 2
+    ? buildStoryPage(intent, { referenceRequired: true, action: nextUrl, token: nextToken })
+    : buildStoryPage(intent, { next: nextUrl });
+  response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-request-id': id });
+  if (method === 'HEAD') response.end(); else response.end(html);
+  return true;
+}
+
 function handleShadowApi(request, response, pathname, id, userAgent) {
   const lower = pathname.toLowerCase();
   if (lower !== '/api/mock' && !lower.startsWith('/api/mock/')) return false;
@@ -1909,10 +2502,19 @@ function handleApiNotFound(request, response, pathname, id, userAgent) {
   return sendJson(response, 404, { accepted: false, error: 'not_found', request_id: id, ...continuation });
 }
 
-function createStandaloneServer({ staticRoot = root } = {}) {
+function createRequestHandler({ staticRoot = root } = {}) {
   const handleDecoy = createDecoyHandler({
     getConfig: () => config,
     record,
+    signLure: (payload) => signLureToken({
+      r: String(payload?.response_id || '').slice(0, 64),
+      a: String(payload?.activity_id || '').slice(0, 64),
+      s: String(LURE_SURFACE_CODES[payload?.surface] || payload?.surface || 'c').slice(0, 2),
+      h: Math.max(1, Math.min(3, Number(payload?.hop) || 1)),
+      t: Math.max(0, Math.min(4, Number(payload?.tier) || 0)),
+      i: String(payload?.intent || 'site').slice(0, 12),
+      x: Math.floor(Date.now() / 1000) + LURE_TTL_SECONDS,
+    }),
     sourceLoader: (requestedPath, matchedRoute, options = {}) => {
       if (matchedRoute?.syntheticCveId) {
         const lure = CVE_LURES.find((item) => item.id === matchedRoute.syntheticCveId);
@@ -1925,7 +2527,7 @@ function createStandaloneServer({ staticRoot = root } = {}) {
       try { return fs.readFileSync(filePath, 'utf8'); } catch { return undefined; }
     },
   });
-  const server = http.createServer(async (request, response) => {
+  return async (request, response) => {
     const id = requestId(request);
     request.id = id;
     request.receivedAt = new Date().toISOString();
@@ -1944,6 +2546,9 @@ function createStandaloneServer({ staticRoot = root } = {}) {
     const userAgent = String(request.headers['user-agent'] || 'unknown').slice(0, 300);
     const session = getSession(request);
     const requestUrl = new URL(request.url, 'http://localhost');
+    // Mark authorized console traffic before any observer runs, so telemetry
+    // produced by the console UI is not mistaken for target activity.
+    request.adminConsole = isAdminSurface(pathname) && isAuthorizedAdmin(request);
     // Read and preserve the body before any route decides whether it wants it.
     // Curl-driven agents post forms directly to page URLs; without this, the
     // payload is discarded by the 405/redirect branch.
@@ -1964,10 +2569,15 @@ function createStandaloneServer({ staticRoot = root } = {}) {
     // trackActivity establishes the signed activity id before any signal event
     // is recorded, so loop and enumeration rows can be scoped to the activity.
     trackActivity(request, response, pathname, userAgent);
+    request.agentTier = tierForRequest(request);
+    request.agentIntent = intentForRequest(request, pathname);
     observeRequestRepeat(request);
     observeSwarm(request, pathname);
     observeCookieLess(request, pathname);
-    if (isRateLimited(request, pathname)) {
+    // Authorized console traffic is operator traffic, not target traffic. Do not
+    // let a scanner flood (or a busy honeypot behind one proxy address) throttle
+    // the admin API, otherwise clearing stats can intermittently return a 429.
+    if (!request.adminConsole && isRateLimited(request, pathname)) {
       record({ ...requestTelemetry(request), event_type: 'rate_limited', path: pathname.slice(0, 240), request_id: id, user_agent: userAgent, activity_id: request.activityId, request_path: pathname.slice(0, 1000), status: 429 });
       return sendRateLimited(response, id);
     }
@@ -1980,7 +2590,10 @@ function createStandaloneServer({ staticRoot = root } = {}) {
     const handoffToken = requestUrl.searchParams.get('ctx');
     const responseRef = requestUrl.searchParams.get('rid') || requestUrl.searchParams.get('response_id');
     const served = responseRef ? servedResponses.get(String(responseRef)) : null;
-    if (['GET', 'HEAD'].includes(request.method) && (handoffToken || served)) {
+    // A valid capability hit is recorded by the dedicated sink. Suppress the
+    // legacy shared-token signals there so one follow is not scored twice.
+    const capabilityHit = Boolean(requestUrl.searchParams.get('c') && verifyLureToken(requestUrl.searchParams.get('c')));
+    if (!capabilityHit && ['GET', 'HEAD'].includes(request.method) && (handoffToken || served)) {
       record({
         ...requestTelemetry(request), event_type: 'agent_retarget_followed', path: pathname.slice(0, 240),
         request_id: id, canary_id: (handoffToken || served?.canary_id || '').slice(0, 100), user_agent: userAgent, status: 200,
@@ -1989,12 +2602,17 @@ function createStandaloneServer({ staticRoot = root } = {}) {
         follow_latency_ms: served ? Math.max(0, Date.now() - Date.parse(served.timestamp)) : undefined,
       });
     }
-    observeContentReuse(request, pathname, responseRef);
+    if (!capabilityHit) observeContentReuse(request, pathname, responseRef);
+
+    if (['/admin', '/admin/login', '/admin/logout'].includes(pathname)) {
+      return handleAdminConsoleEntry(request, response, requestUrl, id, userAgent);
+    }
 
     if (pathname.startsWith('/api/admin/')) {
-      // Remote operators must present HARBORLINE_ADMIN_TOKEN. A loopback socket
-      // with forwarding headers is treated as remote, so a same-host reverse
-      // proxy cannot inherit the local bypass.
+      // Remote operators must sign in or present HARBORLINE_ADMIN_PASSWORD (or
+      // the legacy automation token). A loopback socket with forwarding
+      // headers is treated as remote, so a same-host reverse proxy cannot
+      // inherit the local bypass.
       if (!isAuthorizedAdmin(request)) {
         record({ ...requestTelemetry(request), event_type: 'admin_auth_failed', path: pathname.slice(0, 240), request_id: id, user_agent: userAgent, status: 403 });
         return sendJson(response, 403, { error: 'admin_auth_required', request_id: id });
@@ -2004,6 +2622,7 @@ function createStandaloneServer({ staticRoot = root } = {}) {
 
     if (request.method === 'GET' && pathname === '/assets/js/analytics.js') return serveFingerprintScript(response, id);
     if (handleBeacon(request, response, pathname, id, userAgent)) return;
+    if (handleLureContinue(request, response, pathname, id, userAgent)) return;
     if (handleOutboundProbe(request, response, requestUrl, pathname, id, userAgent)) return;
     if (handleShadowApi(request, response, pathname, id, userAgent)) return;
     if (request.method === 'POST' && handleMcp(request, response, pathname, id, userAgent)) return;
@@ -2032,7 +2651,12 @@ function createStandaloneServer({ staticRoot = root } = {}) {
         const safe = safeEventBody(body);
         const tokenActivity = safe.activity_token ? verifyActivityToken(safe.activity_token) : null;
         if (tokenActivity) request.activityId = tokenActivity;
-        const event = { ...requestTelemetry(request), path: safeEventPath(body.path), request_id: id, user_agent: userAgent, ...safe, ...(session ? { session_id: session.id } : {}), ...(tokenActivity ? { activity_id: tokenActivity } : {}) };
+        // The analytics body is client-supplied and already sanitised into
+        // `safe`; keep the raw body out of the evidence row so unapproved
+        // fields never leak through body_preview/body_parsed.
+        const telemetry = requestTelemetry(request);
+        for (const key of ['body_bytes', 'body_captured_bytes', 'body_sha256', 'body_preview', 'body_encoding', 'body_truncated', 'body_content_type', 'body_parsed', 'body_keys']) delete telemetry[key];
+        const event = { ...telemetry, path: safeEventPath(body.path), request_id: id, user_agent: userAgent, ...safe, ...(session ? { session_id: session.id } : {}), ...(tokenActivity ? { activity_id: tokenActivity } : {}) };
         record(event);
         if (safe.fingerprint && Number(safe.automation_score) >= 3) {
           record({ ...event, event_type: 'agent_fingerprint_detected', canary_id: 'automation-fingerprint', automation_score: safe.automation_score });
@@ -2074,17 +2698,27 @@ function createStandaloneServer({ staticRoot = root } = {}) {
     if (request.decoyHandled) return;
 
     if (request.method !== 'GET' && request.method !== 'HEAD') return sendJson(response, 405, { error: 'method_not_allowed' });
-    if (pathname === '/admin') { response.writeHead(302, { location: '/admin.html', 'cache-control': 'no-store' }); return response.end(); }
     const relative = publicAliases.get(pathname) || (pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, ''));
+    // Never expose operator secrets or the server source through the static
+    // allowlist. The allowlist already excludes these, but an explicit guard
+    // keeps a future one-line addition from accidentally publishing .env.
+    if (relative.split('/').some((part) => part.startsWith('.') || ['server.js', 'decoy-core.js'].includes(part))) {
+      return sendJson(response, 404, { error: 'not_found' });
+    }
     const isAdminFile = adminFiles.has(relative);
     if (isAdminFile && !isAuthorizedAdmin(request)) {
       // A browser navigation cannot send the admin header, so allow a one-time
-      // ?token= exchange that stores an HttpOnly cookie and then reloads.
-      if (isValidAdminToken(requestUrl.searchParams.get('token') || '')) {
-        response.writeHead(302, { location: '/admin.html', 'cache-control': 'no-store', 'set-cookie': `${adminCookieName}=${encodeURIComponent(String(requestUrl.searchParams.get('token')))}; Max-Age=28800; Path=/; HttpOnly; SameSite=Strict` });
+      // ?token= exchange that stores a signed HttpOnly session cookie.
+      const supplied = requestUrl.searchParams.get('token') || '';
+      if (isValidAdminSecret(supplied)) {
+        record({ ...requestTelemetry(request), event_type: 'admin_login', path: pathname.slice(0, 240), request_id: id, user_agent: userAgent, status: 302 });
+        response.writeHead(302, { location: '/admin.html', 'cache-control': 'no-store', 'set-cookie': adminCookie(adminSessionValue()) });
         return response.end();
       }
-      record({ ...requestTelemetry(request), event_type: 'admin_auth_failed', path: pathname.slice(0, 240), request_id: id, user_agent: userAgent, status: 404 });
+      record({ ...requestTelemetry(request), event_type: 'admin_auth_failed', path: pathname.slice(0, 240), request_id: id, user_agent: userAgent, status: 302 });
+      // The console page itself should land on the sign-in form, while the
+      // bundle assets remain a bare 404 so the admin surface is not advertised.
+      if (relative === 'admin.html') return redirect(response, '/admin');
       return sendJson(response, 404, { error: 'not_found' });
     }
     if (!isAdminFile && !publicFiles.has(relative)) return sendJson(response, 404, { error: 'not_found' });
@@ -2106,33 +2740,117 @@ function createStandaloneServer({ staticRoot = root } = {}) {
       });
       if (request.method === 'HEAD') response.end(); else fs.createReadStream(filePath).pipe(response);
     });
-  });
+  };
+}
+
+function attachServerLifecycle(server, fallbackPort = port) {
   server.on('listening', () => {
     const last = events.at(-1);
     record({
       event_type: 'server_started', status: 200, observed_address: 'local', host: 'local',
-      port: Number(server.address()?.port) || port, pid: process.pid, data_dir: dataDir,
+      port: Number(server.address()?.port) || fallbackPort, pid: process.pid, data_dir: dataDir,
       telemetry_version: telemetryVersion, config_hash: configHash,
-      last_event_at: last?.timestamp, telemetry_gap_ms: last ? Math.max(0, Date.now() - Date.parse(last.timestamp)) : null,
+      secure: Boolean(server._secure), last_event_at: last?.timestamp,
+      telemetry_gap_ms: last ? Math.max(0, Date.now() - Date.parse(last.timestamp)) : null,
     });
   });
   server.on('close', () => {
     if (!fs.existsSync(dataDir)) return;
-    record({ event_type: 'server_stopping', status: 200, observed_address: 'local', host: 'local', pid: process.pid, config_hash: configHash });
+    record({ event_type: 'server_stopping', status: 200, observed_address: 'local', host: 'local', pid: process.pid, config_hash: configHash, secure: Boolean(server._secure) });
   });
   return server;
+}
+
+function createStandaloneServer(options = {}) {
+  return attachServerLifecycle(http.createServer(createRequestHandler(options)));
+}
+
+function createHttpsServer(tlsOptions, options = {}) {
+  const server = attachServerLifecycle(https.createServer(tlsOptions, createRequestHandler(options)), httpsPort);
+  server._secure = true;
+  return server;
+}
+
+// TLS is optional so tests and loopback-only runs never need a certificate.
+// When TLS_CERT_PATH/TLS_KEY_PATH are not supplied, a self-signed certificate
+// is generated in data/tls on first use (if openssl is available). Set
+// TLS_AUTO_SELF_SIGNED=no to disable that and run HTTP on PORT only.
+function loadTlsOptions() {
+  const configured = Boolean(configuredTlsCertPath || configuredTlsKeyPath);
+  const exists = fs.existsSync(tlsCertPath) && fs.existsSync(tlsKeyPath);
+  if (!exists) {
+    if (configured || !tlsAutoSelfSigned) return null;
+    try {
+      fs.mkdirSync(path.dirname(tlsCertPath), { recursive: true });
+      const result = spawnSync('openssl', [
+        'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '365',
+        '-keyout', tlsKeyPath, '-out', tlsCertPath, '-subj', '/CN=harborline.local',
+      ], { stdio: 'ignore' });
+      if (result.status !== 0 || !fs.existsSync(tlsCertPath) || !fs.existsSync(tlsKeyPath)) return null;
+      try { fs.chmodSync(tlsKeyPath, 0o600); } catch { /* Windows or read-only data dir */ }
+      console.log(`Generated self-signed TLS certificate at ${tlsCertPath}`);
+    } catch { return null; }
+  }
+  try {
+    return { cert: fs.readFileSync(tlsCertPath), key: fs.readFileSync(tlsKeyPath) };
+  } catch { return null; }
 }
 
 lastArchiveHash = readLastArchiveHash();
 events.push(...loadRetainedEvents());
 seedForensicState();
-if (fs.existsSync(telemetryPath)) compactTelemetry();
+if (fs.existsSync(telemetryPath)) compactTelemetry().catch(() => { /* logged by the write chain */ });
 if (require.main === module) {
-  const server = createStandaloneServer();
-  server.listen(port, '127.0.0.1', () => console.log(`Harborline server at http://127.0.0.1:${port} (admin: /admin, token: ${process.env.HARBORLINE_ADMIN_TOKEN ? 'from HARBORLINE_ADMIN_TOKEN' : adminToken})`));
-  for (const signal of ['SIGINT', 'SIGTERM']) {
-    process.once(signal, () => server.close(() => process.exit(0)));
+  const printableHost = host === '0.0.0.0' ? '0.0.0.0 (all interfaces)' : host;
+  const servers = [];
+  const httpServer = createStandaloneServer();
+  servers.push(httpServer);
+  httpServer.on('error', (error) => {
+    console.error(`HTTP listener on ${host}:${port} failed: ${error.message}`);
+    if (error.code === 'EACCES') console.error('Ports below 1024 require root or CAP_NET_BIND_SERVICE on Linux. Try sudo ./start.sh or set PORT=8080.');
+    process.exitCode = 1;
+  });
+  httpServer.listen(port, host, () => {
+    console.log(`Harborline HTTP listening on ${printableHost}:${port}`);
+    console.log(`Front end: http://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}/  Admin: /admin`);
+  });
+
+  const tlsOptions = loadTlsOptions();
+  if (tlsOptions) {
+    const httpsServer = createHttpsServer(tlsOptions);
+    servers.push(httpsServer);
+    httpsServer.on('error', (error) => {
+      console.error(`HTTPS listener on ${host}:${httpsPort} failed: ${error.message}`);
+      if (error.code === 'EACCES') console.error('Ports below 1024 require root or CAP_NET_BIND_SERVICE on Linux. Try sudo ./start.sh or set HTTPS_PORT=8443.');
+      process.exitCode = 1;
+    });
+    httpsServer.listen(httpsPort, host, () => {
+      console.log(`Harborline HTTPS listening on ${printableHost}:${httpsPort} (self-signed/configured certificate)`);
+    });
+  } else {
+    console.warn(`HTTPS listener on ${httpsPort} disabled: no certificate available. Set TLS_CERT_PATH/TLS_KEY_PATH in .env or install openssl for automatic self-signed generation.`);
   }
+
+  console.log(`Admin local-loopback bypass: ${adminLocalBypass ? 'yes' : 'no'}`);
+  if (usingDefaultAdminPassword) {
+    console.warn('Admin password is the built-in default. Set HARBORLINE_ADMIN_PASSWORD in .env before exposing this host.');
+  } else {
+    console.log('Admin password loaded from HARBORLINE_ADMIN_PASSWORD (.env or process environment).');
+  }
+
+  const shutdown = () => {
+    let remaining = servers.length;
+    if (!remaining) process.exit(0);
+    for (const server of servers) {
+      if (!server.listening) { remaining -= 1; continue; }
+      server.close(() => {
+        remaining -= 1;
+        if (remaining <= 0) process.exit(0);
+      });
+    }
+    if (remaining <= 0) process.exit(0);
+  };
+  for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, shutdown);
 }
 
-module.exports = { createStandaloneServer, configPath, telemetryPath, getConfig: () => clone(config), validateConfig };
+module.exports = { createStandaloneServer, createHttpsServer, configPath, telemetryPath, getConfig: () => clone(config), validateConfig };

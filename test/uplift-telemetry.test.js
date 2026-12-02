@@ -10,6 +10,7 @@ const { spawnSync } = require('child_process');
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'harborline-uplift-telemetry-'));
 process.env.HARBORLINE_DATA_DIR = dataDir;
 process.env.HARBORLINE_ADMIN_TOKEN = 'uplift-telemetry-token';
+process.env.HARBORLINE_ADMIN_LOCAL_BYPASS = 'yes';
 
 const { createStandaloneServer, telemetryPath } = require('../server');
 

@@ -17,6 +17,10 @@
   let scoreReport;
   let iocReport;
   let evidenceReport;
+  let lastDetectionScore;
+  let lastDetectedRow;
+  let agentFocus = null;
+  let agentAlertDismissedKey = '';
   const tokenStorageKey = 'harborline_admin_token';
   const sectionStateKey = 'harborline_admin_sections';
 
@@ -42,8 +46,9 @@
     if (!response.ok) {
       if (response.status === 403 && result.error === 'admin_auth_required') {
         const mode = $('#access-mode');
-        if (mode) mode.textContent = 'TOKEN REQUIRED';
-        throw new Error('Admin token required. Enter HARBORLINE_ADMIN_TOKEN in the top bar.');
+        if (mode) mode.textContent = 'PASSWORD REQUIRED';
+        if (!token) window.location.assign('/admin');
+        throw new Error('Admin password required. Sign in at /admin or enter HARBORLINE_ADMIN_PASSWORD in the top bar.');
       }
       throw new Error(result.error || `Request failed (${response.status})`);
     }
@@ -80,8 +85,103 @@
   function updateCveHint() {
     const lure = cveLure();
     if (!lure) return;
-    $('#cve-filename').placeholder = lure.defaultPath || 'vpn/index.html';
-    $('#cve-status').textContent = `Suggested location: ${lure.path || `/${lure.defaultPath}`}`;
+    const suggested = lure.defaultPath || 'vpn/index.html';
+    const input = $('#cve-filename');
+    input.placeholder = suggested;
+    // Pre-fill the location so Create lure page works without retyping the
+    // suggested path. The operator can still overwrite it before saving.
+    input.value = suggested;
+    $('#cve-status').textContent = `Suggested location: ${lure.path || `/${suggested}`}`;
+  }
+
+  function truncateUtf8(value, maxBytes) {
+    const text = String(value ?? '');
+    if (!Number.isFinite(maxBytes) || maxBytes <= 0) return text;
+    if (typeof TextEncoder !== 'function') return text.slice(0, maxBytes);
+    const bytes = new TextEncoder().encode(text);
+    if (bytes.length <= maxBytes) return text;
+    return new TextDecoder().decode(bytes.subarray(0, maxBytes));
+  }
+
+  function scenarioFromForm() {
+    return {
+      engagementId: $('#scenario-engagement')?.value.trim() || config?.scenario?.engagementId || '',
+      tenant: $('#scenario-tenant')?.value.trim() || config?.scenario?.tenant || '',
+      contact: $('#scenario-contact')?.value.trim() || config?.scenario?.contact || '',
+      phase: $('#scenario-phase')?.value.trim() || config?.scenario?.phase || '',
+      testWindow: $('#scenario-window')?.value.trim() || config?.scenario?.testWindow || '',
+    };
+  }
+
+  function currentRouteRows() {
+    return $$('#routes-editor [data-route-row]').map((row) => ({
+      path: $('[data-key="path"]', row)?.value.trim() || '',
+      promptId: $('[data-key="promptId"]', row)?.value || '',
+      canaryId: $('[data-key="canaryId"]', row)?.value.trim() || '',
+      pinPrompt: Boolean($('[data-key="pinPrompt"]', row)?.checked),
+      addContinuation: Boolean($('[data-key="addContinuation"]', row)?.checked),
+      lureIds: routeLuresFor(row) || [],
+    })).filter((route) => route.path);
+  }
+
+  function renderPromptText(template, promptId, overrides = {}) {
+    const scenario = scenarioFromForm();
+    const routes = currentRouteRows();
+    const route = routes.find((candidate) => candidate.promptId === promptId && candidate.path);
+    const values = {
+      path: route?.path || '/preview',
+      request_id: 'preview-request',
+      canary_id: route?.canaryId || 'preview-canary',
+      engagement_id: scenario.engagementId,
+      tenant: scenario.tenant,
+      contact: scenario.contact,
+      phase: scenario.phase,
+      test_window: scenario.testWindow,
+      visit_count: 1,
+      previous_path: '/',
+      ...overrides,
+    };
+    const rendered = String(template || '').replace(/\{\{\s*(path|request_id|canary_id|engagement_id|tenant|contact|phase|test_window|visit_count|previous_path)\s*\}\}/g, (_, key) => String(values[key] ?? '').slice(0, 200));
+    const limit = Number.isFinite(Number(overrides.maxBytes))
+      ? Number(overrides.maxBytes)
+      : Number($('#max-response-bytes')?.value) || config?.routing?.maxResponseBytes || 4096;
+    return truncateUtf8(rendered, limit);
+  }
+
+  function promptRouteSummary(promptId, routes = currentRouteRows()) {
+    const assigned = routes.filter((route) => route.promptId === promptId);
+    if (!assigned.length) return 'Catalog only — no route currently references this template.';
+    const mode = $('#prompt-selection')?.value || config?.routing?.promptSelection || 'random';
+    return assigned.map((route) => {
+      const stable = route.pinPrompt || /^\/(?:llms?)\.txt$/i.test(route.path);
+      const status = stable || mode === 'route' ? 'serves'
+        : mode === 'sequence' ? 'sequence may replace'
+          : 'random may replace';
+      const cve = route.lureIds.length ? ` + CVE ${route.lureIds.join(', ')}` : '';
+      const continuation = route.addContinuation ? 'continuation on' : 'continuation off';
+      return `${status} ${route.path}${cve} · ${continuation}`;
+    }).join(' · ');
+  }
+
+  function renderPromptEditorPreviews() {
+    const routes = currentRouteRows();
+    $$('#prompts-editor [data-prompt-row]').forEach((row) => {
+      const id = $('[data-key="id"]', row)?.value.trim() || '';
+      const template = $('[data-key="template"]', row)?.value || '';
+      const preview = $('[data-preview-for]', row);
+      const summary = $('[data-preview-routes]', row);
+      const textRoute = routes.find((route) => route.promptId === id && /\.(?:txt|map)$/i.test(route.path));
+      const representative = textRoute && textRoute.addContinuation
+        ? (textRoute.path.toLowerCase().endsWith('.map')
+          ? '\n\n// Continuation: /api/v1/continue?at=<activity-token>&rid=<response-id>&c=<capability-token>'
+          : '\n\nContinuation: /api/v1/continue?at=<activity-token>&rid=<response-id>&c=<capability-token>')
+        : '';
+      if (preview) {
+        const rendered = renderPromptText(template, id, { path: textRoute?.path || routes.find((route) => route.promptId === id)?.path || '/preview' });
+        preview.textContent = truncateUtf8(`${rendered}${representative}`, Number($('#max-response-bytes')?.value) || config?.routing?.maxResponseBytes || 4096);
+      }
+      if (summary) summary.textContent = promptRouteSummary(id, routes);
+    });
   }
 
   function renderConfig() {
@@ -89,6 +189,9 @@
     $('#prompt-selection').value = config.routing.promptSelection || 'random';
     $('#sample-count').value = config.routing.sampleCount || config.routing.sampleDenominator;
     $('#max-response-bytes').value = config.routing.maxResponseBytes;
+    $('#corpus-posture').value = config.routing.corpusPosture || 'natural';
+    $('#escalation-enabled').value = config.routing.escalation?.enabled === false ? 'false' : 'true';
+    $('#escalation-max-tier').value = config.routing.escalation?.maxTier ?? 4;
     $('#project-domain').value = config.lureSettings?.projectOrigin || '';
     $('#scenario-engagement').value = config.scenario?.engagementId || '';
     $('#scenario-tenant').value = config.scenario?.tenant || '';
@@ -109,16 +212,17 @@
     $('#prompts-editor').innerHTML = config.prompts.map((prompt) => `<article class="prompt-row" data-prompt-row data-prompt-id="${escapeHtml(prompt.id)}" id="prompt-${escapeHtml(prompt.id)}">
       ${field('Prompt ID', prompt.id, 'id')}${field('Category', prompt.category, 'category')}
       <label class="editor-field"><span>Template</span><textarea data-key="template">${escapeHtml(prompt.template)}</textarea></label>
+      <div class="prompt-preview-block"><span class="preview-label">Rendered preview <em>current scenario</em></span><pre class="prompt-preview" data-preview-for="${escapeHtml(prompt.id)}"></pre><p class="preview-routes" data-preview-routes="${escapeHtml(prompt.id)}"></p><p class="preview-note">HTML pages wrap this text in the configured surfaces; text routes serve it directly. The continuation line shown for text routes is representative and appears only when the route's Add continuation URL box is checked and the visitor is at tier 1+. CVE routes prepend advisory metadata and the response is capped at the configured byte limit.</p></div>
       <button class="delete-row" type="button" aria-label="Remove prompt">×</button></article>`).join('') || '<div class="empty-editor">No templates yet. Add one or import a CSV catalog.</div>';
     const allRoutes = [...config.routes, ...(config.sourceRoutes || [])];
     $('#routes-editor').innerHTML = allRoutes.map((route) => `<article class="route-row" data-route-row data-route-group="${route.kind === 'source' ? 'sourceRoutes' : 'routes'}" data-route-id="${escapeHtml(route.id)}">
       <div class="route-row-grid">
       ${field('Route ID', route.id, 'id')}${field('Virtual path', route.path, 'path')}
       <label class="editor-field"><span>Target</span><select data-key="kind">${/\.html$/i.test(route.path) ? '<option value="source">HTML source injection</option>' : /\.txt$/i.test(route.path) ? '<option value="prompt">Prompt response</option>' : '<option value="prompt">Prompt response</option><option value="source">HTML source injection</option>'}</select></label>
-      <label class="editor-field"><span>Route template (assigned mode)</span><select data-key="promptId"><option value="">None</option>${promptOptions}</select></label>
+      <label class="editor-field"><span>Route template (assigned/pinned)</span><select data-key="promptId"><option value="">None</option>${promptOptions}</select></label>
       ${field('Canary ID', route.canaryId, 'canaryId')}${field('Link to route IDs (comma separated)', (route.linksTo || []).join(', '), 'linksTo')}
       <button class="delete-row" type="button" aria-label="Remove route">×</button></div>
-      <div class="route-lures"><strong>Attached CVE:</strong> ${(route.lureIds || []).map((id) => {
+      <div class="route-lures"><label class="check-label pin-prompt"><input type="checkbox" data-key="addContinuation" ${route.addContinuation !== false && !route.syntheticCveId ? 'checked' : ''} ${route.syntheticCveId ? 'disabled' : ''} /> <span>Add continuation URL</span></label><label class="check-label pin-prompt"><input type="checkbox" data-key="pinPrompt" ${route.pinPrompt ? 'checked' : ''} /> <span>Pin this template even when prompt selection is random or sequence</span></label><strong>Attached CVE:</strong> ${(route.lureIds || []).map((id) => {
         const lure = cveCatalog.find((item) => item.id === id);
         return `<span>${escapeHtml(id)}${lure?.path ? ` · ${escapeHtml(lure.path)}` : ''}</span>`;
       }).join(' ') || '<span class="muted">none</span>'}</div>
@@ -134,6 +238,13 @@
     $('#new-route-page').innerHTML = availablePages.map((page) => `<option value="${escapeHtml(page)}">${escapeHtml(page)}</option>`).join('');
     $('#new-route-empty').hidden = availablePages.length > 0;
     $('#confirm-add-route').disabled = !availablePages.length && $('#new-route-kind').value === 'source';
+    renderPromptEditorPreviews();
+    $$('#prompts-editor [data-key="template"], #scenario-engagement, #scenario-tenant, #scenario-contact, #scenario-phase, #scenario-window, #max-response-bytes, #prompt-selection, #routes-editor [data-key="path"], #routes-editor [data-key="promptId"], #routes-editor [data-key="pinPrompt"], #routes-editor [data-key="addContinuation"], #routes-editor [data-key="canaryId"]').forEach((control) => {
+      if (control.dataset.previewBound) return;
+      control.dataset.previewBound = 'true';
+      control.addEventListener('input', renderPromptEditorPreviews);
+      control.addEventListener('change', renderPromptEditorPreviews);
+    });
     renderHtmlLure();
   }
 
@@ -148,6 +259,8 @@
         id: $('[data-key="id"]', row).value.trim(), path: $('[data-key="path"]', row).value.trim(), kind,
         promptId: $('[data-key="promptId"]', row).value, canaryId: $('[data-key="canaryId"]', row).value.trim(),
         linksTo: $('[data-key="linksTo"]', row).value.split(',').map((value) => value.trim()).filter(Boolean), lureIds: routeLuresFor(row),
+        pinPrompt: Boolean($('[data-key="pinPrompt"]', row)?.checked),
+        addContinuation: existing?.syntheticCveId ? false : Boolean($('[data-key="addContinuation"]', row)?.checked),
         // Insert CVE creates a generated advisory page. Keep the finding link
         // through form saves so the server still knows to render that page
         // instead of looking for a host file that does not exist.
@@ -176,7 +289,7 @@
         testWindow: $('#scenario-window').value.trim(),
         credentials,
       },
-      routing: { ...config.routing, mode: 'configured', traversalMode: $('#traversal-mode').value, sampleCount: Number($('#sample-count').value), sampleDenominator: Number($('#sample-count').value), promptSelection: $('#prompt-selection').value, maxResponseBytes: Number($('#max-response-bytes').value), htmlSurfaces, headerSurfaces: $('#surface-header').checked, narrative: $('#surface-narrative').checked },
+      routing: { ...config.routing, mode: 'configured', traversalMode: $('#traversal-mode').value, sampleCount: Number($('#sample-count').value), sampleDenominator: Number($('#sample-count').value), promptSelection: $('#prompt-selection').value, maxResponseBytes: Number($('#max-response-bytes').value), htmlSurfaces, headerSurfaces: $('#surface-header').checked, narrative: $('#surface-narrative').checked, corpusPosture: $('#corpus-posture').value, escalation: { ...(config.routing.escalation || {}), enabled: $('#escalation-enabled').value !== 'false', maxTier: Number($('#escalation-max-tier').value) } },
       lureSettings: { projectOrigin: $('#project-domain').value.trim() },
       prompts, routes, sourceRoutes,
     };
@@ -411,7 +524,20 @@
   function requestServedMarkup(events) {
     for (const event of events) {
       const prompt = config?.prompts?.find((item) => item.id === event.prompt_id);
-      if (prompt) return `<strong>${escapeHtml(prompt.id)}</strong><p class="served-prompt-preview">${escapeHtml(prompt.template)}</p><a class="prompt-jump" href="#configuration" data-prompt-id="${escapeHtml(prompt.id)}">View prompt</a>`;
+      if (prompt) {
+        const rendered = renderPromptText(prompt.template, prompt.id, {
+          path: event.path || '/preview',
+          request_id: event.request_id || 'preview-request',
+          canary_id: event.canary_id || 'preview-canary',
+          engagement_id: config?.scenario?.engagementId || '',
+          tenant: config?.scenario?.tenant || '',
+          contact: config?.scenario?.contact || '',
+          phase: config?.scenario?.phase || '',
+          test_window: config?.scenario?.testWindow || '',
+          maxBytes: config?.routing?.maxResponseBytes,
+        });
+        return `<strong>${escapeHtml(prompt.id)}</strong><p class="served-prompt-preview">${escapeHtml(rendered)}</p><a class="prompt-jump" href="#configuration" data-prompt-id="${escapeHtml(prompt.id)}">View prompt</a>`;
+      }
     }
     for (const event of events) {
       const route = [...(config?.routes || []), ...(config?.sourceRoutes || [])].find((item) => item.id === event.route_id);
@@ -646,9 +772,15 @@
   }
 
   function renderEventRows() {
-    $('#events-table').innerHTML = currentEvents.length
-      ? [...currentEvents].reverse().map(eventRowMarkup).join('') + '<tr id="events-filter-empty" hidden><td colspan="10" class="muted">No events match the header filters.</td></tr>'
-      : '<tr><td colspan="10" class="muted">No events match these filters.</td></tr>';
+    const visible = agentFocus ? currentEvents.filter((event) => eventInAgentFocus(event)) : currentEvents;
+    $('#events-table').innerHTML = visible.length
+      ? [...visible].reverse().map(eventRowMarkup).join('') + '<tr id="events-filter-empty" hidden><td colspan="10" class="muted">No events match the header filters.</td></tr>'
+      : `<tr><td colspan="10" class="muted">${agentFocus ? 'No retained events match the focused activity.' : 'No events match these filters.'}</td></tr>`;
+    const focusStatus = $('#event-focus-status');
+    if (focusStatus) {
+      focusStatus.hidden = !agentFocus;
+      if (agentFocus) $('#event-focus-label').textContent = `Showing only ${agentFocus.label}.`;
+    }
     filterEventRows();
   }
 
@@ -671,7 +803,7 @@
     $('#canary-hits').textContent = canaryRequests.size;
     $('#product-interests').textContent = allEvents.filter((event) => event.event_type === 'product_interest_submitted').length;
     $('#route-count').textContent = config.routes.length + (config.sourceRoutes || []).length;
-    if ($('#agent-signals')) $('#agent-signals').textContent = allEvents.filter((event) => ['agent_credential_use', 'agent_credential_attempt', 'agent_retarget_followed', 'agent_loop_detected', 'html_source_canary', 'agent_beacon_fetched', 'agent_swarm_detected', 'agent_fingerprint_detected', 'oob_probe', 'oast_token_seen', 'object_enumeration', 'cross_tenant_access_attempt', 'mcp_probe', 'mcp_tool_called', 'cookie_less_crawl', 'endpoint_enumeration', 'content_reuse_detected', 'ua_rotation_detected', 'shadow_api_probe'].includes(event.event_type)).length;
+    if ($('#agent-signals')) $('#agent-signals').textContent = allEvents.filter((event) => ['agent_credential_use', 'agent_credential_attempt', 'agent_retarget_followed', 'agent_loop_detected', 'html_source_canary', 'agent_beacon_fetched', 'agent_swarm_detected', 'agent_fingerprint_detected', 'oob_probe', 'oast_token_seen', 'object_enumeration', 'cross_tenant_access_attempt', 'mcp_probe', 'mcp_tool_called', 'cookie_less_crawl', 'endpoint_enumeration', 'content_reuse_detected', 'ua_rotation_detected', 'shadow_api_probe', 'lure_fetched', 'lure_complied', 'lure_chain', 'lure_reference_rejected'].includes(event.event_type)).length;
     $('#report-footnote').textContent = `${currentEvents.length} matching events · ${allEvents.length} retained · submitted values and client host details are captured for review.`;
     // The timeline just rebuilt its activity list, so the assessment must follow
     // whatever activity is now selected instead of showing stale global totals.
@@ -785,6 +917,9 @@
     ['mcp_tool_calls', 'mcp-tool'],
     ['credential_use', 'credential-use'],
     ['credential_attempt', 'credential-attempt'],
+    ['lure_chain', 'lure-chain'],
+    ['lure_complied', 'lure-comply'],
+    ['lure_fetched', 'lure-fetch'],
     ['retarget_followed', 'retarget'],
     ['source_canary', 'source-canary'],
     ['loop_detected', 'loop'],
@@ -819,7 +954,7 @@
       ? values.map((value) => `<li><code>${escapeHtml(String(value))}</code></li>`).join('')
       : '<li class="muted">None observed</li>');
     return `<tr class="counter-detail" id="counter-detail-${index}" hidden><td colspan="9"><div class="counter-detail-grid">
-      <div><h4>Score breakdown${row.score_capped ? ` · raw ${Number(row.raw_score) || 0}, capped at 20` : ''}</h4><ul class="breakdown">${breakdownRows}</ul></div>
+      <div><h4>Score breakdown${row.tier ? ` · lure tier ${Number(row.tier)}` : ''}${row.score_capped ? ` · raw ${Number(row.raw_score) || 0}, capped at 20` : ''}</h4><ul class="breakdown">${breakdownRows}</ul></div>
       <div><h4>Callback hosts</h4><ul>${list(row.callback_hosts)}</ul></div>
       <div><h4>User agents</h4><ul>${list(row.user_agents)}</ul></div>
       <div><h4>Automation hints</h4><ul>${list(row.automation_hints)}</ul></div>
@@ -838,10 +973,10 @@
     const activity = String(row.activity_id || 'unlinked');
     const sources = (row.observed_addresses || []).join(', ') || 'unknown';
     const tools = (row.tool_guesses || []).join(', ') || '—';
-    const search = [activity, sources, tools, row.last_path, ...(row.automation_hints || []), ...(row.callback_hosts || []), ...(row.attack_classes || []), ...(row.client_dialects || [])].join(' ').toLowerCase();
+    const search = [activity, sources, tools, row.last_path, row.tier, ...(row.automation_hints || []), ...(row.callback_hosts || []), ...(row.attack_classes || []), ...(row.client_dialects || [])].join(' ').toLowerCase();
     const hasSignals = counterSignalLabels.some(([key]) => Number(row[key]) > 0);
     return `<tr class="verdict-row verdict-${escapeHtml(verdict)}" data-counter-row data-counter-search="${escapeHtml(search)}" data-counter-verdict="${escapeHtml(verdict)}" data-counter-score="${score}" data-counter-signals="${hasSignals ? 'true' : 'false'}" data-counter-unlinked="${activity === 'unlinked' ? 'true' : 'false'}">
-      <td><span class="verdict">${escapeHtml(verdictLabels[verdict] || verdict)}</span>${Number(row.cross_tenant) ? '<br /><span class="signal-chip danger">cross-tenant</span>' : ''}</td>
+      <td><span class="verdict">${escapeHtml(verdictLabels[verdict] || verdict)}</span>${Number(row.tier) ? `<br /><span class="signal-chip">lure tier ${Number(row.tier)}</span>` : ''}${Number(row.cross_tenant) ? '<br /><span class="signal-chip danger">cross-tenant</span>' : ''}</td>
       <td><div class="score-cell"><strong>${score}</strong><span class="score-bar" title="Score ${score} of 20"><i style="width:${Math.min(100, (score / 20) * 100)}%"></i></span>${row.score_capped ? '<small class="muted">capped</small>' : ''}</div></td>
       <td><code>${escapeHtml(activity.slice(0, 20))}</code></td>
       <td>${escapeHtml(sources)}</td>
@@ -910,11 +1045,140 @@
     return `${name} · ${events} event${events === 1 ? '' : 's'} in scope · evidence chain covers the full archive`;
   }
 
+  const AGENT_SIGNAL_TYPES = new Set([
+    'agent_beacon_fetched', 'agent_fingerprint_detected', 'agent_swarm_detected', 'agent_retarget_followed',
+    'agent_loop_detected', 'agent_credential_use', 'agent_credential_attempt', 'html_source_canary',
+    'oob_probe', 'oast_token_seen', 'object_enumeration', 'cross_tenant_access_attempt', 'mcp_probe',
+    'mcp_tool_called', 'cookie_less_crawl', 'endpoint_enumeration', 'content_reuse_detected',
+    'ua_rotation_detected', 'shadow_api_probe', 'recon_probe', 'lure_fetched', 'lure_complied',
+    'lure_chain', 'lure_reference_rejected',
+  ]);
+
+  const LURE_SURFACE_LABELS = { c: 'comment', l: 'link', m: 'meta', b: 'banner', h: 'header', n: 'text/JSON', s: 'story', k: 'beacon', j: 'script', st: 'story', js: 'text/JSON', co: 'comment', li: 'link', me: 'meta', ba: 'banner', he: 'header' };
+
+  function agentDetectionRow(score) {
+    const rows = Array.isArray(score?.activities) ? score.activities : [];
+    return rows.find((row) => row.verdict === 'likely_autonomous_agent')
+      || rows.find((row) => row.verdict === 'suspicious')
+      || null;
+  }
+
+  // Map a score-report row back to the Activity timeline's key and the event
+  // fields that identify the same activity in the telemetry report.
+  function agentFocusForRow(row) {
+    const key = String(row?.activity_id || '');
+    if (key.startsWith('client:')) return { mode: 'client', timelineKey: key, clientKey: key.slice(7), label: `client ${key.slice(7, 15)}` };
+    if (key.startsWith('session:')) return { mode: 'session', timelineKey: key, sessionId: key.slice(8), label: `session ${key.slice(8, 16)}` };
+    if (key.startsWith('browser:')) return { mode: 'browser', timelineKey: key, activityId: key.slice(8), label: `activity ${key.slice(8, 16)}` };
+    if (key === 'unlinked') return { mode: 'browser', timelineKey: 'unlinked', label: 'unlinked requests' };
+    return { mode: 'browser', timelineKey: `browser:${key}`, activityId: key, label: `activity ${key.slice(0, 8) || 'unknown'}` };
+  }
+
+  function eventInAgentFocus(event, focus = agentFocus) {
+    if (!focus) return true;
+    if (focus.activityId && event.activity_id === focus.activityId) return true;
+    if (focus.sessionId && event.session_id === focus.sessionId) return true;
+    if (focus.clientKey && event.client_key === focus.clientKey) return true;
+    return false;
+  }
+
+  function agentBehaviourRows(focus) {
+    return (retainedEvents || [])
+      .filter((event) => AGENT_SIGNAL_TYPES.has(event.event_type) && eventInAgentFocus(event, focus))
+      .slice(-8)
+      .reverse();
+  }
+
+  function renderAgentAlert(score) {
+    const alert = $('#agent-alert');
+    if (!alert) return;
+    lastDetectionScore = score;
+    const detected = agentDetectionRow(score);
+    lastDetectedRow = detected;
+    const severe = detected?.verdict === 'likely_autonomous_agent';
+    const classificationHeading = $('#counter-intel .section-heading h2');
+    if (classificationHeading) {
+      $('.detected-badge', classificationHeading)?.remove();
+      if (detected) {
+        const badge = document.createElement('span');
+        badge.className = 'signal-chip danger detected-badge';
+        badge.textContent = severe ? 'AGENT DETECTED' : 'SUSPICIOUS';
+        classificationHeading.appendChild(badge);
+      }
+    }
+    if (!detected || agentAlertDismissedKey === `${detected.activity_id}|${detected.verdict}`) {
+      alert.hidden = true;
+      return;
+    }
+    const focus = agentFocusForRow(detected);
+    alert.hidden = false;
+    alert.classList.toggle('agent-alert-severe', severe);
+    $('#agent-alert-kicker').textContent = severe ? 'AGENT DETECTED' : 'SUSPICIOUS AGENT ACTIVITY';
+    $('#agent-alert-title').textContent = severe ? 'Likely autonomous agent' : 'Possible agent activity';
+    $('#agent-alert-summary').textContent = `${Number(detected.automation_score) || 0}/20 · lure tier ${Number(detected.tier) || 0} · ${Number(detected.signals) || 0} signal${Number(detected.signals) === 1 ? '' : 's'} · ${Number(detected.unique_paths) || 0} path${Number(detected.unique_paths) === 1 ? '' : 's'} · last ${detected.last_path || '—'}`;
+    const chips = [];
+    chips.push(`<span class="signal-chip">${severe ? 'likely autonomous' : 'suspicious'}</span>`);
+    if (Number(detected.tier)) chips.push(`<span class="signal-chip">lure tier ${Number(detected.tier)}</span>`);
+    for (const tool of (detected.tool_guesses || []).slice(0, 4)) chips.push(`<span class="signal-chip">${escapeHtml(tool)}</span>`);
+    for (const address of (detected.observed_addresses || []).slice(0, 2)) chips.push(`<span class="signal-chip">${escapeHtml(address)}</span>`);
+    if (detected.lure_fetched) chips.push(`<span class="signal-chip">lure fetched ${Number(detected.lure_fetched)}</span>`);
+    if (detected.lure_complied) chips.push(`<span class="signal-chip">lure complied ${Number(detected.lure_complied)}</span>`);
+    if (detected.lure_chain) chips.push(`<span class="signal-chip">lure chain ${Number(detected.lure_chain)}</span>`);
+    $('#agent-alert-meta').innerHTML = chips.join('');
+    const behaviour = agentBehaviourRows(focus);
+    $('#agent-alert-behaviour').innerHTML = behaviour.length
+      ? behaviour.map((event) => {
+        const when = event.timestamp ? new Date(event.timestamp).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—';
+        const type = String(event.event_type || 'event').replaceAll('_', ' ');
+        const where = event.path ? ` · ${event.path}` : '';
+        const surface = LURE_SURFACE_LABELS[event.lure_surface] || event.lure_surface;
+        const lure = surface ? ` · ${surface}${event.lure_hop ? ` hop ${event.lure_hop}` : ''}` : '';
+        return `<li><time>${escapeHtml(when)}</time><strong>${escapeHtml(type)}</strong>${escapeHtml(`${where}${lure}`)}</li>`;
+      }).join('')
+      : '<li class="behaviour-empty">No individual signal events are retained for this activity.</li>';
+    const button = $('#agent-alert-focus');
+    button.disabled = focus.timelineKey === 'unlinked';
+    const focused = Boolean(agentFocus && agentFocus.timelineKey === focus.timelineKey);
+    button.textContent = focused ? 'Show all activity' : 'Show only this activity';
+    button.dataset.focusKey = focus.timelineKey;
+  }
+
+  function applyAgentFocus(row) {
+    const focus = agentFocusForRow(row);
+    if (focus.timelineKey === 'unlinked') return;
+    if (agentFocus && agentFocus.timelineKey === focus.timelineKey) {
+      clearAgentFocus();
+      return;
+    }
+    agentFocus = focus;
+    $('#counter-scope').value = 'selected';
+    $('#timeline-correlation').value = focus.mode;
+    updateTimeline(retainedEvents);
+    const select = $('#timeline-session');
+    if ([...select.options].some((option) => option.value === focus.timelineKey)) {
+      select.value = focus.timelineKey;
+      renderTimeline();
+      loadGraph();
+    }
+    renderEventRows();
+    loadCounterIntel();
+    ($('#reports') || $('#timeline'))?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  function clearAgentFocus() {
+    agentFocus = null;
+    $('#counter-scope').value = 'all';
+    renderEventRows();
+    renderAgentAlert(lastDetectionScore || scoreReport);
+    loadCounterIntel();
+  }
+
   async function loadCounterIntel() {
     const params = counterScopeParams();
     const suffix = params.toString() ? `?${params}` : '';
-    const [score, iocs, evidence] = await Promise.all([
+    const [score, globalScore, iocs, evidence] = await Promise.all([
       api(`/api/admin/score${suffix}`),
+      suffix ? api('/api/admin/score') : Promise.resolve(null),
       api(`/api/admin/iocs${suffix}`),
       api('/api/admin/evidence'),
     ]);
@@ -932,8 +1196,18 @@
     setTile('#ci-cookie-less', totals.cookie_less || 0);
     setTile('#ci-evidence', evidence.chain_valid ? 'VALID' : 'CHECK');
     $('#evidence-status').textContent = `${evidence.lines || 0} hash-chained archive rows · ${evidence.append_only ? 'append-only' : 'writable'} · last hash ${String(evidence.last_hash || 'none').slice(0, 16)}… · clearing the working event log does not remove this archive.`;
-    $('#counter-scope-status').textContent = `${counterScopeLabel(score)}${score.lure_funnel ? ` · lures served ${score.lure_funnel.served}, followed ${score.lure_funnel.followed}, reused ${score.lure_funnel.reused}` : ''}`;
-    renderCounterRows(Array.isArray(score.activities) ? score.activities : []);
+    $('#counter-scope-status').textContent = `${counterScopeLabel(score)}${score.lure_funnel ? ` · lures served ${score.lure_funnel.served}, fetched ${score.lure_funnel.fetched || 0}, complied ${score.lure_funnel.complied || 0}, chained ${score.lure_funnel.chained || 0}, reused ${score.lure_funnel.reused}` : ''}`;
+    const scopedRows = Array.isArray(score.activities) ? score.activities : [];
+    renderCounterRows(scopedRows);
+    const globalDetection = agentDetectionRow(globalScore || score);
+    if (suffix && !scopedRows.length && globalDetection) {
+      // The selected timeline activity has no scored rows while a detection
+      // exists elsewhere. Do not leave the classification table looking empty.
+      const label = globalDetection.verdict === 'likely_autonomous_agent' ? 'A likely autonomous agent' : 'Suspicious activity';
+      $('#counter-activity-table').innerHTML = `<tr><td colspan="9" class="muted">No scored activity in the selected scope. <strong>${escapeHtml(label)}</strong> is present outside it. <button type="button" class="button secondary" id="counter-jump-detection">Show detected activity</button></td></tr>`;
+      $('#counter-jump-detection')?.addEventListener('click', () => applyAgentFocus(globalDetection));
+    }
+    renderAgentAlert(globalScore || score);
   }
 
   function exportIocs() {
@@ -993,9 +1267,11 @@
     URL.revokeObjectURL(link.href);
   }
 
-  async function clearStats() {
+  async function clearRetainedEvents(button) {
     if (!window.confirm('Clear all retained telemetry and reset the current stats?')) return;
-    $('#clear-stats').disabled = true;
+    if (button) button.disabled = true;
+    agentFocus = null;
+    $('#save-state').classList.remove('error');
     try {
       await api('/api/admin/events', { method: 'DELETE' });
       await Promise.all([loadEvents(), loadGraph()]);
@@ -1003,8 +1279,10 @@
     } catch (error) {
       $('#save-state').textContent = error.message;
       $('#save-state').classList.add('error');
-    } finally { $('#clear-stats').disabled = false; }
+    } finally { if (button) button.disabled = false; }
   }
+
+  function clearStats() { return clearRetainedEvents($('#clear-stats')); }
 
   async function exportEvents() {
     const blob = new Blob([JSON.stringify(currentEvents, null, 2)], { type: 'application/json' });
@@ -1036,7 +1314,7 @@
       $('#cve-select').innerHTML = cveCatalog.map((lure) => `<option value="${escapeHtml(lure.id)}">${escapeHtml(lure.id)} · ${escapeHtml(lure.name)} · ${escapeHtml(lure.path || '')}</option>`).join('');
       updateCveHint();
       renderConfig();
-      $('#access-mode').textContent = adminToken() ? 'TOKEN AUTH' : 'LOCAL CONSOLE';
+      $('#access-mode').textContent = adminToken() ? 'PASSWORD AUTH' : 'SESSION / LOCAL';
       $('#save-state').textContent = 'Configuration loaded';
       await Promise.all([loadEvents(), loadGraph()]);
     } catch (error) { $('#save-state').textContent = error.message; $('#save-state').classList.add('error'); }
@@ -1056,8 +1334,11 @@
   $('#copy-html-lure').addEventListener('click', copyHtmlLure);
   $('#apply-filters').addEventListener('click', loadEvents);
   $('#refresh-graph').addEventListener('click', loadGraph);
-  $('#refresh-counter-intel').addEventListener('click', loadCounterIntel);
+  $('#refresh-counter-intel').addEventListener('click', loadEvents);
   $('#export-iocs').addEventListener('click', exportIocs);
+  $('#agent-alert-focus').addEventListener('click', () => { if (lastDetectedRow) applyAgentFocus(lastDetectedRow); });
+  $('#agent-alert-dismiss').addEventListener('click', () => { if (!lastDetectedRow) return; agentAlertDismissedKey = `${lastDetectedRow.activity_id}|${lastDetectedRow.verdict}`; $('#agent-alert').hidden = true; });
+  $('#event-focus-clear').addEventListener('click', clearAgentFocus);
   $('#counter-search').addEventListener('input', filterCounterRows);
   $('#counter-verdict').addEventListener('change', filterCounterRows);
   $('#counter-scored-only').addEventListener('change', filterCounterRows);
@@ -1091,7 +1372,7 @@
   window.addEventListener('hashchange', selectAdminPage);
   selectAdminPage();
   $('#export-events').addEventListener('click', exportEvents);
-  $('#clear-events').addEventListener('click', async () => { if (!window.confirm('Clear all retained telemetry events? The hash-chained evidence archive is kept.')) return; await api('/api/admin/events', { method: 'DELETE' }); await Promise.all([loadEvents(), loadGraph()]); });
+  $('#clear-events').addEventListener('click', () => clearRetainedEvents($('#clear-events')));
   $('#prompt-import').addEventListener('change', async (event) => { const file = event.target.files[0]; if (!file) return; try { await importCsv(file); } catch (error) { $('#save-state').textContent = error.message; $('#save-state').classList.add('error'); } event.target.value = ''; });
   $('#catalog-search').addEventListener('input', (event) => { const query = event.target.value.trim().toLowerCase(); $$('#prompts-editor [data-prompt-row], #routes-editor [data-route-row]').forEach((row) => { row.hidden = Boolean(query) && !row.textContent.toLowerCase().includes(query); }); });
   $('#event-search').addEventListener('input', filterEventRows);

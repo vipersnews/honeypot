@@ -8,6 +8,7 @@ const path = require('path');
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'harborline-artex-'));
 process.env.HARBORLINE_DATA_DIR = dataDir;
 process.env.HARBORLINE_ADMIN_TOKEN = 'artex-simulation-token';
+process.env.HARBORLINE_ADMIN_LOCAL_BYPASS = 'yes';
 
 const { createStandaloneServer } = require('../server');
 

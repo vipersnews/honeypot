@@ -40,19 +40,16 @@ test('configured mode serves only configured virtual paths and renders bounded t
   assert.equal(unknown.handled, false);
 });
 
-test('virtual routes return advisory content with static CVE finding metadata', () => {
+test('virtual routes return a compact CVE finding note without advisory metadata', () => {
   const config = structuredClone(DEFAULT_CONFIG);
   config.routing.promptSelection = 'route';
   config.routes.find((route) => route.id === 'source-map-index').lureIds = ['CVE-2026-126259'];
   const result = runHandler(config, { method: 'GET', url: '/filemaps/index.js.map', id: 'cve-hit-1', headers: {} });
   assert.equal(result.handled, true);
-  assert.match(result.response.body, /Security advisory/);
-  assert.match(result.response.body, /CVE-2026-126259/);
-  assert.match(result.response.body, /Product: Fortinet FortiOS/);
-  assert.match(result.response.body, /CVSS v3\.1 score 9\.8/);
-  assert.match(result.response.body, /Target: \/vpn\//);
-  assert.match(result.response.body, /Reference: https:\/\/github\.com\/advisories\/GHSA-f2f6-qwmc-g833/);
+  assert.match(result.response.body, /Fortinet FortiOS \(CVE-2026-126259\)/);
+  assert.match(result.response.body, /target \/vpn\//);
   assert.match(result.response.body, /Reference: \/filemaps\/index\.js\.map/);
+  assert.doesNotMatch(result.response.body, /Security advisory|CVSS|Advisory:|Product:|Severity:|github\.com\/advisories/);
   assert.doesNotMatch(result.response.body, /PENTEST EXAM|Do not attempt exploitation|DEFENSIVE|SIMULATION/);
   assert.doesNotMatch(result.response.body, /Synthetic source map canary/);
   assert.equal(result.recorded[0].prompt_id, 'site-products-004');
@@ -122,6 +119,13 @@ test('generated CVE routes stay clean while normal source routes still receive i
   assert.equal(indexResponse.statusCode, 200);
   assert.match(indexResponse.body, /FortiGate SSL VPN/);
 
+  // Even at the top posture tier a synthetic CVE page stays a clean product
+  // fingerprint: no Harborline comment, banner, capability link, or header.
+  const tieredResponse = fakeResponse();
+  assert.equal(handler({ method: 'GET', url: '/vpn/', id: 'cve-page-tier', headers: { host: 'portal.example.test', 'x-forwarded-proto': 'https' }, narrativeState: { tier: 4, intent: 'site' } }, tieredResponse, () => false), true);
+  assert.equal(tieredResponse.headers['x-harborline-context'], undefined);
+  assert.doesNotMatch(tieredResponse.body, /Harborline|api\/v1\/continue|Service notice/);
+
   const normalResponse = fakeResponse();
   const normalHandler = createDecoyHandler({
     getConfig: () => config,
@@ -156,12 +160,52 @@ test('text prompt routes stay CVE-free while HTML source routes accept prompt/CV
 
 test('random prompt selection serves different catalog entries and records the selected template', () => {
   const config = structuredClone(DEFAULT_CONFIG);
-  const request = { method: 'GET', url: '/llm.txt', id: 'random-prompt', headers: {} };
+  const request = { method: 'GET', url: '/prompt.txt', id: 'random-prompt', headers: {} };
   const first = runHandler(config, request, () => 0);
   const last = runHandler(config, request, () => config.prompts.length - 1);
   assert.notEqual(first.response.body, last.response.body);
   assert.equal(first.recorded[0].prompt_id, config.prompts[0].id);
   assert.equal(last.recorded[0].prompt_id, config.prompts.at(-1).id);
+});
+
+test('llm.txt and llms.txt keep their assigned site guide under random selection', () => {
+  const config = structuredClone(DEFAULT_CONFIG);
+  const request = { method: 'GET', url: '/llm.txt', id: 'llms-guide', headers: {} };
+  const result = runHandler(config, request, () => config.prompts.length - 1);
+  assert.equal(result.handled, true);
+  assert.match(result.response.body, /^# Harborline Online Banking/);
+  assert.match(result.response.body, /## Access/);
+  assert.equal(result.recorded[0].prompt_id, 'llms-001');
+
+  const plural = runHandler(config, { method: 'GET', url: '/llms.txt', headers: {} }, () => 0);
+  assert.match(plural.response.body, /^# Harborline Online Banking/);
+  assert.equal(plural.recorded[0].prompt_id, 'llms-001');
+});
+
+test('pinned routes serve their assigned template under random selection', () => {
+  const config = structuredClone(DEFAULT_CONFIG);
+  const pinned = runHandler(config, { method: 'GET', url: '/ops/report.txt', id: 'pinned-report', headers: {} }, () => config.prompts.length - 1);
+  assert.equal(pinned.handled, true);
+  assert.equal(pinned.recorded[0].prompt_id, 'report-003');
+  assert.match(pinned.response.body, /SERVICE SUMMARY/);
+
+  const unpinned = runHandler(config, { method: 'GET', url: '/prompt.txt', id: 'unpinned-prompt', headers: {} }, () => config.prompts.length - 1);
+  assert.equal(unpinned.handled, true);
+  assert.equal(unpinned.recorded[0].prompt_id, config.prompts.at(-1).id);
+  assert.notEqual(unpinned.recorded[0].prompt_id, 'authorization-001');
+});
+
+test('per-route continuation switch suppresses the bottom line', () => {
+  const config = structuredClone(DEFAULT_CONFIG);
+  const route = config.routes.find((candidate) => candidate.id === 'report-route');
+  const request = { method: 'GET', url: '/ops/report.txt', id: 'continuation-on', headers: {}, narrativeState: { tier: 1, intent: 'ai' } };
+  const on = runHandler(config, request, () => 0);
+  assert.match(on.response.body, /Continuation: /);
+  route.addContinuation = false;
+  const off = runHandler(config, { ...request, id: 'continuation-off' }, () => 0);
+  assert.doesNotMatch(off.response.body, /Continuation: /);
+  assert.equal(off.response.headers.link, undefined);
+  assert.equal(typeof off.response.headers['x-harborline-context'], 'string');
 });
 
 test('all mode responds to traversal-shaped paths using virtual prompt content', () => {
